@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <ReadyXbox/ReadyXbox.h>
+
+#include <ready/xbox/AccountManager.hpp>
+
+#include <cstdlib>
+#include <cstring>
+
+using namespace ready::xbox;
+
+struct ready_xbox_client {
+    AccountManager accounts;
+};
+
+namespace {
+constexpr std::size_t maxInput = 64 * 1024;
+
+JSON inputObject(const uint8_t* input, std::size_t size) {
+    auto value = input && size > 0 && size <= maxInput ? JSON::parse(input, input + size, nullptr, false) : JSON();
+    if (!value.is_object()) {
+        throw Error("invalid_request", "Invalid request");
+    }
+    return value;
+}
+
+JSON run(AccountManager& accounts, std::string_view operation, const JSON& options, const Cancelled& cancelled) {
+    const auto profile = stringField(options, "profile");
+    if (operation == "sign_in_begin") {
+        return accounts.begin(profile);
+    }
+    if (operation == "sign_in_complete") {
+        return accounts.complete(profile, stringField(options, "attempt"), stringField(options, "callback"), cancelled);
+    }
+    if (operation == "session_restore") {
+        const auto renew = options.find("renew");
+        return accounts.restore(profile, renew != options.end() && *renew == true, cancelled);
+    }
+    if (operation == "session_stored") {
+        return accounts.stored(profile);
+    }
+    if (operation == "sign_in_cancel") {
+        accounts.cancel(profile);
+    } else if (operation == "sign_out") {
+        accounts.signOut(profile);
+    } else {
+        throw Error("unsupported_operation", "Unknown operation");
+    }
+    return JSON::object();
+}
+
+int exportJSON(const JSON& value, uint8_t** output, std::size_t* size) {
+    const auto text = value.dump(-1, ' ', false, JSON::error_handler_t::replace);
+    auto* buffer = static_cast<uint8_t*>(std::malloc(text.size()));
+    if (!buffer) {
+        return -1;
+    }
+    std::memcpy(buffer, text.data(), text.size());
+    *output = buffer;
+    *size = text.size();
+    return 0;
+}
+}
+
+uint32_t ready_xbox_abi_version(void) {
+    return READY_XBOX_ABI_VERSION;
+}
+
+ready_xbox_client* ready_xbox_client_create(const uint8_t* configuration, std::size_t size) {
+    try {
+        const auto value = inputObject(configuration, size);
+        const auto xboxLive = value.find("xboxLive");
+        ClientConfiguration client{stringField(value, "clientID"), stringField(value, "redirectURI"),
+                                   xboxLive == value.end() || *xboxLive != false};
+        auto store = std::make_shared<KeychainStore>(stringField(value, "keychainService"));
+        return new ready_xbox_client{{std::move(client), std::move(store)}};
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void ready_xbox_client_destroy(ready_xbox_client* client) {
+    delete client;
+}
+
+int ready_xbox_execute(ready_xbox_client* client, const char* operation, const uint8_t* options,
+                       std::size_t optionsSize, ready_xbox_cancel_callback cancelled, void* context,
+                       uint8_t** output, std::size_t* outputSize) {
+    if (!output || !outputSize) {
+        return -1;
+    }
+    *output = nullptr;
+    *outputSize = 0;
+    try {
+        JSON result;
+        try {
+            if (!client || !operation || strnlen(operation, 65) > 64) {
+                throw Error("invalid_request", "Invalid request");
+            }
+            Cancelled isCancelled;
+            if (cancelled) {
+                isCancelled = [=] { return cancelled(context) != 0; };
+            }
+            result = run(client->accounts, operation, inputObject(options, optionsSize), isCancelled);
+            result["type"] = "result";
+        } catch (const Error& error) {
+            result = {{"type", "error"}, {"code", error.code}, {"message", error.what()}, {"status", error.status}};
+        } catch (...) {
+            result = {{"type", "error"}, {"code", "internal_error"}, {"message", "The operation failed"}};
+        }
+        return exportJSON(result, output, outputSize);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void ready_xbox_free(uint8_t* output, std::size_t) {
+    std::free(output);
+}

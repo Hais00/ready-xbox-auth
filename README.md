@@ -1,123 +1,87 @@
-<p align="center"><img width="128" src="assets/Icon/Icon.ico" /></p>
-<h1 align="center">Xodus</h1>
-<p align="center">The great gaming migration to Linux</p>
-<p align="center">
-    <a href="https://discord.gg/ZG774FK4tq">
-        <img src="https://img.shields.io/discord/1123890623586504714?logo=discord&style=for-the-badge&color=red&label=Game+Launchers+Reverse+Engineering" alt="Discord" />
-    </a>
-</p>
+# ReadyXbox
 
-> [!CAUTION]
-> This is an unofficial project - use at your own risk. It is not affiliated with, endorsed by, or sponsored by Microsoft or XBOX; all trademarks, product names, and company names or logos mentioned herein are the property of their respective owners.
-> This is the *only official* repository of Xodus. We are not affiliated with any other projects using our name or repository.
+The Microsoft and Xbox sign-in engine of the Ready launcher: C++20 for macOS 14 and later on Apple
+Silicon, with a C API and a Swift binding. It connects a Microsoft account to a launcher profile, keeps
+the session in the macOS keychain, renews it and removes it. It needs neither Wine nor a helper process.
 
-## Current state of the project
+It is a fork of [Xodus](https://github.com/xodus-gaming/xodus) limited to authentication, on the branch
+`ready/xbox-auth`. [PROVENANCE.md](PROVENANCE.md) says which parts were ported and from which revision.
+Game packages, licenses and `xgameruntime` stay in Xodus. This project is unofficial and is not
+affiliated with Microsoft or Xbox.
 
-The project can now login, download packages and obtain licenses for games.
+## Sign-in
 
-These parts are still quite scattered around.
+1. `sign_in_begin` makes the address of Microsoft's page: authorization code flow with PKCE (S256), a
+   random `state` and `nonce`, personal accounts only. There is no client secret.
+2. The app shows it, on macOS with `ASWebAuthenticationSession`, and receives the redirect.
+3. `sign_in_complete` checks the redirect, exchanges the code and verifies the ID token: RS256 signature
+   with Microsoft's published keys, issuer, tenant, audience, lifetime and nonce.
+4. It then asks Xbox Live for the gamertag. A refusal does not undo the Microsoft sign-in. It is reported
+   on its own, as `xbox.status` and `xbox.reason`.
 
-- [x] Device login
-- [x] User login
-- [x] XBOX authorization
-- [x] MSIXVC download
-- [x] On-demand .exe decryption [#50](https://github.com/xodus-gaming/xodus/issues/50)
-- [ ] MSIXVC2 support [#53](https://github.com/xodus-gaming/xodus/issues/53)
+| `xbox.reason` | Meaning |
+| --- | --- |
+| `not_requested` | The client is configured without the Xbox Live scopes |
+| `not_authorized` | Xbox Live does not accept this client or account |
+| `no_xbox_account` | The Microsoft account has no Xbox profile yet |
+| `region_unavailable`, `adult_verification_required`, `child_account` | Xbox Live asks for something else |
+| `service_unavailable` | Temporary. The next `session_restore` asks again |
 
-## FAQ
+A connected account does not give access to the store or partner APIs. Microsoft authorizes those
+separately, and [the product query](https://learn.microsoft.com/en-us/xbox/gdk/docs/store/commerce/service-to-service/microsoft-store-apis/xstore-v9-query-for-products)
+only accepts partner services.
 
-**Q: What is Xodus**  
-Xodus aims to bring XBOX PC games to Linux and possibly Mac devices.
+## Session
 
-**Q: When can I play my Minecraft Bedrock?**  
-While Xodus is quickly maturing, there is still a lot of work to support it from Wine standpoint to provide necessary XBOX Services to games.  
-_TL;DR_ soon<sup>tm</sup>
+- The keychain item of a profile has the refresh token, the client ID, the profile and the verified
+  Microsoft identity. A record of another profile or client ID is not accepted.
+- Access tokens stay in memory. Xbox Live tokens are dropped after the check.
+- `session_restore` renews the session five minutes before the access token expires, when `renew` is
+  true and at the first use after a start. Renewals of a profile are never simultaneous.
+- `session_expired` and `account_changed` delete the stored session. A network failure, an outage or a
+  wrong client configuration keeps it.
+- `sign_out` deletes it at once. A renewal that is still running cannot store it again. Microsoft has no
+  address where a public client can revoke a refresh token. The person can do it from their account page.
+- An app signed with an application identifier uses the data protection keychain, only on this Mac.
+  Other builds use the login keychain. No call opens a keychain dialog.
+- The login keychain ties an item to the signature of the build that made it. An ad hoc build that was
+  compiled again reports `credential_storage_locked` until its old item, **Ready · Xbox**, is deleted in
+  Keychain Access. Sign with a certificate to avoid it.
+- Results and errors never contain tokens, e-mail addresses, Microsoft identifiers or server messages.
 
-**Q: How to get involved?**  
-Start by joining our Discord or review any open GitHub issues .
+## Client ID
 
-**Q: What games will be supported?**  
-We hope to manage to support most of the catalog, the limitation is the game has to be GDK and in MSIXVC format.  
-So far `Gears of War 4` is a prominent unsupported title for the time being.
+Register an application in the [Microsoft Entra admin center](https://entra.microsoft.com):
 
-**Q: Will XBOX Backward Compatibility on PC work?**  
-While Xodus is capable of downloading and running those titles. It's possible these games will work only after additional patches to wine, dxvk or vkd3d-proton.
+1. **Supported account types**: personal Microsoft accounts.
+2. **Authentication → Add a platform → iOS / macOS** with the app's bundle ID. The redirect is
+   `msauth.<bundle ID>://auth`. Other reverse-domain schemes also work, web addresses do not.
+3. **Allow public client flows**: yes. Do not create a secret.
 
-## Building
+Pass the application (client) ID and the redirect as `clientID` and `redirectURI`. The ID is public.
+Set `xboxLive` to false for a client that may only identify the account.
 
-The project structure is as follows.
+References: [authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow),
+[desktop redirects](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration),
+[ID token claims](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference),
+[Xbox services authentication](https://learn.microsoft.com/en-us/gaming/gdk/docs/services/fundamentals/s2s-auth-calls/service-authentication/live-website-authentication).
 
-```
-.
-├── msixvc - [rlib] common rlib crate for utilities for parsing MSIXVC and XSP files
-├── xodus - [rlib] common rlib crate that contains core xodus functionality, API calls abstractions and utilities
-├── xodus-cli - [bin] CLI currently used for iterating over new xodus features
-└── xodus-service - [bin] service process exposing a xodus.sock for IPC communication, it takes care of xgameruntime.dll integration.
-```
+## Build and test
 
-> [!NOTE]
-> xodus-service aims to become a main point of integration. All xodus clients will connect to it to interact with games and XBOX services.
-
-### Prerequisites
-
-- Rust version 1.98 or later
-- Right now CLI relies on wry and tao to show a login page. Consult https://docs.rs/wry/latest/wry/#platform-considerations
-- xodus-service relies on `protoc` to compile `proto/` definitions make sure to install it for your platform
-
-### Running
-
-Building all crates in release mode
-
-```bash
-cargo build --release --workspace
-```
-
-Running cli in debug
-
-```
-cargo run -- --help
+```sh
+cmake -S . -B build
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure
+swift test --package-path Bindings/Swift
 ```
 
-Running xodus-service in debug
+CMake downloads the pinned nlohmann JSON 3.11.3. `-DREADY_XBOX_JSON_INCLUDE=<include>` and
+`-DREADY_XBOX_JSON_LICENSE=<LICENSE.MIT>` use a local copy. The result is `build/ReadyXbox.framework`,
+with its licenses. Set `READY_XBOX_FRAMEWORK_DIR` to test the binding against another directory.
 
-```
-cargo run --bin xodus-service
-```
+`AccountTests` runs the whole flow against an in-memory Microsoft and Xbox Live, with a signing key made
+at each run. `KeychainTests` uses the real keychain under a name of its own. No test needs an account.
 
-Debug and profile `xodus-cli` or `xodus-service` with [tokio-console](https://github.com/tokio-rs/console)
+## License
 
-```
-RUSTFLAGS="--cfg tokio_unstable" cargo run --features tokio_console 
-```
-
-> [!WARNING]
-> For better performance when decrypting MSIXVC files, the `aes` and `ssse3` features are enabled on `x86_64`,
-> and the `aes` feature is enabled on `aarch64`. This means that the program will crash with an illegal instruction
-> error when running on a CPU which doesn't support those instructions.
->
-> See https://en.wikipedia.org/wiki/AES_instruction_set for a list of compatible CPUs (every processor from
-> 2011 onwards should be supported).
-
-### CLI Usage
-
-```
-Usage: xodus-cli <COMMAND>
-
-Commands:
-  download    Download msixvc or xsp files for a given game
-  license     Dump CIKs for use with XvdTool
-  extract     Extract locally stored msixvc file
-  login       
-  streaming   Download and extract the game through streaming algorithm
-  clep        Generate or decrypt base64-encoded CLEP challenge data
-  sp-license  Decode SPLicenseBlock
-  help        Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
-```
-
-## Special Thanks
-
-- [XvdTool.Streaming](https://github.com/LukeFZ/XvdTool.Streaming) and [CikExtractor](https://github.com/LukeFZ/CikExtractor) by LukeFZ
+GPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

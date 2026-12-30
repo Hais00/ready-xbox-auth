@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+import ReadyXbox
+
+public struct ReadyXboxError: Error, LocalizedError, Equatable, Sendable {
+  public let code: String
+  public let message: String
+
+  public init(code: String, message: String = "") {
+    self.code = code
+    self.message = message
+  }
+
+  public var errorDescription: String? { message }
+}
+
+/// One Microsoft sign-in page. Its answer arrives at an address with `callbackScheme`.
+public struct ReadyXboxSignIn: Equatable, Sendable {
+  public let attempt: String
+  public let url: URL
+  public let callbackScheme: String
+  public let expiresIn: TimeInterval
+
+  public init(attempt: String, url: URL, callbackScheme: String, expiresIn: TimeInterval) {
+    self.attempt = attempt
+    self.url = url
+    self.callbackScheme = callbackScheme
+    self.expiresIn = expiresIn
+  }
+}
+
+/// A verified Microsoft account. `xbox` says separately whether Xbox Live accepts it from this client.
+public struct ReadyXboxAccount: Equatable, Sendable {
+  public enum Access: Equatable, Sendable {
+    case available(gamertag: String)
+    case unavailable(reason: String)
+  }
+
+  /// Opaque and stable for one account and client ID.
+  public let id: String
+  public let displayName: String
+  public let expiresIn: TimeInterval
+  public let xbox: Access
+
+  public init(id: String, displayName: String, expiresIn: TimeInterval, xbox: Access) {
+    self.id = id
+    self.displayName = displayName
+    self.expiresIn = expiresIn
+    self.xbox = xbox
+  }
+}
+
+/// Requests block: use a background thread. Tokens stay in the framework and in the keychain.
+public final class ReadyXboxClient: @unchecked Sendable {
+  public typealias Cancelled = @Sendable () -> Bool
+
+  private final class Cancellation {
+    let requested: Cancelled
+    init(_ requested: @escaping Cancelled) { self.requested = requested }
+  }
+
+  private let client: OpaquePointer
+
+  public static var isCompatible: Bool { ready_xbox_abi_version() == READY_XBOX_ABI_VERSION }
+
+  public init(clientID: String, redirectURI: String, keychainService: String, xboxLive: Bool = true) throws {
+    guard Self.isCompatible else {
+      throw ReadyXboxError(code: "abi_mismatch", message: "ReadyXbox ABI version mismatch")
+    }
+    let configuration = try JSONSerialization.data(withJSONObject: [
+      "clientID": clientID, "redirectURI": redirectURI, "keychainService": keychainService, "xboxLive": xboxLive,
+    ])
+    guard let client = configuration.withUnsafeBytes({
+      ready_xbox_client_create($0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+    }) else { throw ReadyXboxError(code: "invalid_request", message: "Invalid ReadyXbox configuration") }
+    self.client = client
+  }
+
+  deinit { ready_xbox_client_destroy(client) }
+
+  public func beginSignIn(profile: UUID) throws -> ReadyXboxSignIn {
+    let value = try request("sign_in_begin", profile: profile)
+    guard let attempt = value["attempt"] as? String, let url = (value["url"] as? String).flatMap(URL.init(string:)),
+          let scheme = value["callbackScheme"] as? String, let expiry = value["expiresIn"] as? Double
+    else { throw Self.invalidResponse }
+    return ReadyXboxSignIn(attempt: attempt, url: url, callbackScheme: scheme, expiresIn: expiry)
+  }
+
+  public func completeSignIn(profile: UUID, attempt: String, callback: URL,
+                             cancelled: Cancelled? = nil) throws -> ReadyXboxAccount {
+    try account(request("sign_in_complete", profile: profile,
+                        options: ["attempt": attempt, "callback": callback.absoluteString], cancelled: cancelled))
+  }
+
+  public func cancelSignIn(profile: UUID) throws {
+    _ = try request("sign_in_cancel", profile: profile)
+  }
+
+  public func restore(profile: UUID, renew: Bool = false, cancelled: Cancelled? = nil) throws -> ReadyXboxAccount {
+    try account(request("session_restore", profile: profile, options: ["renew": renew], cancelled: cancelled))
+  }
+
+  /// Name of the stored account, or nil without one. Does not use the network.
+  public func storedName(profile: UUID) throws -> String? {
+    let value = try request("session_stored", profile: profile)
+    return value["stored"] as? Bool == true ? value["displayName"] as? String ?? "" : nil
+  }
+
+  public func signOut(profile: UUID) throws {
+    _ = try request("sign_out", profile: profile)
+  }
+
+  private static let invalidResponse = ReadyXboxError(code: "invalid_response", message: "Invalid ReadyXbox response")
+
+  private func account(_ value: [String: Any]) throws -> ReadyXboxAccount {
+    guard let id = value["accountID"] as? String, !id.isEmpty, let expiry = value["expiresIn"] as? Double,
+          let xbox = value["xbox"] as? [String: Any] else { throw Self.invalidResponse }
+    let gamertag = xbox["status"] as? String == "available" ? xbox["gamertag"] as? String : nil
+    return ReadyXboxAccount(id: id, displayName: value["displayName"] as? String ?? "", expiresIn: expiry,
+      xbox: gamertag.map { .available(gamertag: $0) } ?? .unavailable(reason: xbox["reason"] as? String ?? ""))
+  }
+
+  private func request(_ operation: String, profile: UUID, options: [String: Any] = [:],
+                       cancelled: Cancelled? = nil) throws -> [String: Any] {
+    let input = try JSONSerialization.data(
+      withJSONObject: options.merging(["profile": profile.uuidString.lowercased()]) { _, profile in profile })
+    let cancellation = Unmanaged.passRetained(Cancellation(cancelled ?? { false }))
+    defer { cancellation.release() }
+    var output: UnsafeMutablePointer<UInt8>?
+    var size = 0
+    let status = input.withUnsafeBytes { bytes in
+      ready_xbox_execute(client, operation, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, { context in
+        guard let context else { return 1 }
+        return Unmanaged<Cancellation>.fromOpaque(context).takeUnretainedValue().requested() ? 1 : 0
+      }, cancellation.toOpaque(), &output, &size)
+    }
+    guard status == 0, let output else {
+      throw ReadyXboxError(code: "internal_error", message: "ReadyXbox did not provide a response")
+    }
+    defer { ready_xbox_free(output, size) }
+    guard let value = try? JSONSerialization.jsonObject(with: Data(bytes: output, count: size)) as? [String: Any],
+          let type = value["type"] as? String else { throw Self.invalidResponse }
+    guard type == "result" else {
+      throw ReadyXboxError(code: value["code"] as? String ?? "internal_error",
+                           message: value["message"] as? String ?? "The operation failed")
+    }
+    return value
+  }
+}

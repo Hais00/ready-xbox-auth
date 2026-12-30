@@ -1,3 +1,3 @@
-/target
-.env
-samples
+/build*/
+.build/
+.DS_Store

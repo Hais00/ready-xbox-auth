@@ -1,0 +1,20 @@
+ReadyXbox
+=========
+
+Microsoft and Xbox sign-in engine of the Ready launcher.
+Copyright (C) 2026 the Ready contributors. Licensed under GPL-3.0-only.
+The GPL text accompanies the framework and is in the repository as LICENSE.
+
+ReadyXbox is a modified version of Xodus, limited to authentication and
+rewritten in C++ for macOS on Apple Silicon.
+  Copyright (C) the Xodus contributors, https://github.com/xodus-gaming/xodus
+  Revision 75c6fe755b245cfdb31086697c0d188e855c969a, GNU GPL version 3
+  Changes made in December 2026 are described in PROVENANCE.md.
+
+ReadyXbox uses nlohmann JSON v3.11.3, Copyright (c) 2013-2023 Niels Lohmann,
+under the MIT license, whose text accompanies the framework as LICENSE.MIT.
+macOS supplies libcurl, Security and CoreFoundation.
+
+This is an unofficial project. It is not affiliated with, endorsed by or
+sponsored by Microsoft or Xbox. Microsoft and Xbox are trademarks of the
+Microsoft group of companies.
