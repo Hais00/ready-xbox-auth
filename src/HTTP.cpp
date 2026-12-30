@@ -165,20 +165,60 @@ std::size_t writeToSink(char* data, std::size_t size, std::size_t count, void* c
     return total;
 }
 
-bool isSafeHTTPSURL(std::string_view url) {
-    if (url.size() > 4096 || url.rfind("https://", 0) != 0) return false;
+bool isAllowedXboxCDNHost(std::string_view authority) {
+    // Strip optional :port (no userinfo allowed before this point).
+    const std::size_t colon = authority.rfind(':');
+    std::string_view host = colon == authority.npos ? authority : authority.substr(0, colon);
+    if (colon != authority.npos) {
+        const std::string_view port = authority.substr(colon + 1);
+        if (port.empty() || port.find_first_not_of("0123456789") != port.npos) return false;
+    }
+    std::string lower(host);
+    for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    constexpr std::string_view kSuffixes[] = {
+        ".xboxlive.com",
+        ".delivery.mp.microsoft.com",
+        ".windowsupdate.com",
+        ".msecnd.net",
+    };
+    for (const auto suffix : kSuffixes) {
+        if (lower.size() > suffix.size() &&
+            lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isSafeCDNRangeURL(std::string_view url, bool& isHTTPS) {
+    if (url.size() > 4096) return false;
     for (const unsigned char ch : url) {
         if (ch <= 32 || ch >= 127) return false;
     }
-    const std::size_t authEnd = url.find_first_of("/?#", 8);
-    const std::string_view authority = authEnd == url.npos ? url.substr(8) : url.substr(8, authEnd - 8);
-    return !authority.empty() && authority.find('@') == authority.npos;
+    std::size_t hostStart = 0;
+    if (url.rfind("https://", 0) == 0) {
+        isHTTPS = true;
+        hostStart = 8;
+    } else if (url.rfind("http://", 0) == 0) {
+        isHTTPS = false;
+        hostStart = 7;
+    } else {
+        return false;
+    }
+    const std::size_t authEnd = url.find_first_of("/?#", hostStart);
+    const std::string_view authority =
+        authEnd == url.npos ? url.substr(hostStart) : url.substr(hostStart, authEnd - hostStart);
+    if (authority.empty() || authority.find('@') != authority.npos) return false;
+    return isHTTPS || isAllowedXboxCDNHost(authority);
 }
 }  // namespace
 
 int systemHTTPSRange(const std::string& url, std::uint64_t start, std::uint64_t endInclusive,
                      const StreamSink& sink, const Cancelled& cancelled) {
-    if (!isSafeHTTPSURL(url) || endInclusive < start) {
+    bool isHTTPS = true;
+    if (!isSafeCDNRangeURL(url, isHTTPS) || endInclusive < start) {
         throw Error("invalid_request", "Invalid CDN URL or range");
     }
     static const CURLcode initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -199,8 +239,8 @@ int systemHTTPSRange(const std::string& url, std::uint64_t start, std::uint64_t 
     set(CURLOPT_URL, url.c_str());
     set(CURLOPT_RANGE, range.c_str());
     set(CURLOPT_USERAGENT, "Ready/1 (ReadyXbox)");
-    set(CURLOPT_PROTOCOLS_STR, "https");
-    set(CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    set(CURLOPT_PROTOCOLS_STR, isHTTPS ? "https" : "http,https");
+    set(CURLOPT_REDIR_PROTOCOLS_STR, isHTTPS ? "https" : "http,https");
     set(CURLOPT_FOLLOWLOCATION, 1L);
     set(CURLOPT_MAXREDIRS, 5L);
     set(CURLOPT_PROXY, "");

@@ -423,6 +423,9 @@ std::string findFirstExe(const std::filesystem::path& root) {
 
 std::string PackageFileEntry::downloadURL() const {
     if (cdnRootPaths.empty() || relativeURL.empty()) return {};
+    for (const auto& root : cdnRootPaths) {
+        if (root.rfind("https://", 0) == 0) return root + relativeURL;
+    }
     return cdnRootPaths.front() + relativeURL;
 }
 
