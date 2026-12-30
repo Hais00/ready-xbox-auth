@@ -39,16 +39,21 @@ execute_process(COMMAND /usr/bin/xcrun --show-sdk-path
 
 add_library(ReadyXboxCore STATIC
   src/AccountManager.cpp
+  src/BCryptRSA.cpp
+  src/CLEP.cpp
   src/Common.cpp
   src/CredentialStore.cpp
   src/HTTP.cpp
   src/Identity.cpp
+  src/LiveSOAP.cpp
   src/OAuth.cpp
+  src/SPLicense.cpp
+  src/StoreLibrary.cpp
   src/XboxLive.cpp
 )
 target_include_directories(ReadyXboxCore PUBLIC include)
-target_include_directories(ReadyXboxCore SYSTEM PUBLIC "${READY_XBOX_JSON_INCLUDE}")
-target_link_libraries(ReadyXboxCore PUBLIC "${sdk}/usr/lib/libcurl.tbd"
+target_include_directories(ReadyXboxCore SYSTEM PUBLIC "${READY_XBOX_JSON_INCLUDE}" "${sdk}/usr/include/libxml2")
+target_link_libraries(ReadyXboxCore PUBLIC "${sdk}/usr/lib/libcurl.tbd" "${sdk}/usr/lib/libxml2.tbd"
   "-framework CoreFoundation" "-framework Security")
 target_compile_options(ReadyXboxCore PRIVATE -Wall -Wextra)
 set_target_properties(ReadyXboxCore PROPERTIES
@@ -85,7 +90,7 @@ add_custom_command(TARGET ReadyXbox POST_BUILD
 )
 
 if(BUILD_TESTING)
-  foreach(name IN ITEMS AccountTests KeychainTests)
+  foreach(name IN ITEMS AccountTests KeychainTests LiveTests)
     add_executable(${name} tests/${name}.cpp)
     target_link_libraries(${name} PRIVATE ReadyXboxCore)
     add_test(NAME ${name} COMMAND ${name})

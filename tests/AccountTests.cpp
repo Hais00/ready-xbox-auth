@@ -303,10 +303,10 @@ void signsOut() {
         expectError("cancelled", "a sign-out during a renewal", [&] { test.accounts->restore(home, true); });
         require(!test.store->load(home), "a renewal restored the session");
     }
-    // Without a client ID the stored credentials can still be removed.
+    // Without a client ID TokenBroker mode is active, and stored OAuth credentials can still be removed.
     test.signIn(home, "alice");
     const auto unconfigured = test.make(true, "");
-    expectError("oauth_configuration_required", "no client", [&] { unconfigured->begin(home); });
+    require(unconfigured->begin(home).at("mode") == "token_broker", "no client uses TokenBroker");
     unconfigured->signOut(home);
     require(!test.store->load(home), "sign-out without a client");
 }

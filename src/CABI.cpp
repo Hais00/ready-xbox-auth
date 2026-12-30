@@ -13,7 +13,7 @@ struct ready_xbox_client {
 };
 
 namespace {
-constexpr std::size_t maxInput = 64 * 1024;
+constexpr std::size_t maxInput = 128 * 1024;
 
 JSON inputObject(const uint8_t* input, std::size_t size) {
     auto value = input && size > 0 && size <= maxInput ? JSON::parse(input, input + size, nullptr, false) : JSON();
@@ -23,17 +23,40 @@ JSON inputObject(const uint8_t* input, std::size_t size) {
     return value;
 }
 
+std::string completePayload(const JSON& options) {
+    const auto data = options.find("data");
+    if (data != options.end()) {
+        if (data->is_string()) {
+            return data->get<std::string>();
+        }
+        if (data->is_object()) {
+            return data->dump();
+        }
+        throw Error("invalid_request", "Invalid sign-in payload");
+    }
+    return stringField(options, "callback");
+}
+
 JSON run(AccountManager& accounts, std::string_view operation, const JSON& options, const Cancelled& cancelled) {
     const auto profile = stringField(options, "profile");
     if (operation == "sign_in_begin") {
         return accounts.begin(profile);
     }
     if (operation == "sign_in_complete") {
-        return accounts.complete(profile, stringField(options, "attempt"), stringField(options, "callback"), cancelled);
+        auto payload = completePayload(options);
+        auto result = accounts.complete(profile, stringField(options, "attempt"), payload, cancelled);
+        wipe(payload);
+        return result;
     }
     if (operation == "session_restore") {
         const auto renew = options.find("renew");
         return accounts.restore(profile, renew != options.end() && *renew == true, cancelled);
+    }
+    if (operation == "library") {
+        const auto market = stringField(options, "market");
+        const auto language = stringField(options, "language");
+        return accounts.library(profile, market.empty() ? "US" : market,
+                                language.empty() ? "en-US" : language, cancelled);
     }
     if (operation == "session_stored") {
         return accounts.stored(profile);

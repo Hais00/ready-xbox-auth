@@ -52,13 +52,24 @@ JSON parseObject(std::string_view text);
 /// The member as a string, or empty.
 std::string stringField(const JSON& object, std::string_view key);
 
+std::string base64(std::string_view bytes);
+/// Empty when the text is not valid standard base64.
+std::string decodeBase64(std::string_view text);
 std::string base64URL(std::string_view bytes);
 /// Empty when the text is not unpadded base64url.
 std::string decodeBase64URL(std::string_view text);
 std::string percentEncode(std::string_view value);
 std::string formEncode(const Fields& values);
 std::string sha256(std::string_view bytes);
+std::string hmacSHA256(std::string_view key, std::string_view data);
+std::string randomBytes(std::size_t count);
+std::string randomAlphanumeric(std::size_t count);
+std::string randomUUID(bool uppercase = false);
 std::string randomToken();
+std::string formatISO8601(std::int64_t epoch);
+/// Returns 0 on invalid date text.
+std::int64_t parseISO8601(std::string_view text);
+std::string xmlEscape(std::string_view text);
 bool equalSecrets(std::string_view left, std::string_view right);
 /// Printable ASCII without spaces, 1...maximum bytes.
 bool isVisible(std::string_view value, std::size_t maximum);

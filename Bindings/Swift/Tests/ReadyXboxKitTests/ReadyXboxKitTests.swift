@@ -62,10 +62,17 @@ final class ReadyXboxKitTests: XCTestCase {
     XCTAssertNoThrow(try client.signOut(profile: profile))
   }
 
-  func testMissingAndInvalidConfiguration() throws {
-    let missing = try client(id: "")
-    XCTAssertEqual(code { _ = try missing.beginSignIn(profile: profile) }, "oauth_configuration_required")
-    XCTAssertNoThrow(try missing.signOut(profile: profile))
+  func testTokenBrokerAndInvalidConfiguration() throws {
+    let broker = try client(id: "")
+    let page = try broker.beginSignIn(profile: profile)
+    XCTAssertEqual(page.mode, "token_broker")
+    XCTAssertEqual(page.url.host, "login.live.com")
+    XCTAssertEqual(page.url.path, "/ppsecure/InlineLogin.srf")
+    XCTAssertEqual(page.callbackScheme, "")
+    XCTAssertEqual(page.headers["cxh-protocol"], "TokenBroker")
+    XCTAssertNotNil(page.userAgent)
+    XCTAssertEqual(code { _ = try broker.library(profile: profile) }, "not_signed_in")
+    XCTAssertNoThrow(try broker.signOut(profile: profile))
     let web = try client(redirect: "https://ready.example/auth")
     XCTAssertEqual(code { _ = try web.beginSignIn(profile: profile) }, "oauth_configuration_invalid")
     XCTAssertThrowsError(try ReadyXboxClient(clientID: "", redirectURI: "", keychainService: ""))

@@ -3,6 +3,7 @@
 
 #include "CredentialStore.hpp"
 #include "Identity.hpp"
+#include "LiveAuth.hpp"
 #include "OAuth.hpp"
 #include "XboxLive.hpp"
 
@@ -10,9 +11,11 @@
 #include <mutex>
 
 namespace ready::xbox {
-/// Microsoft sessions of the launcher's profiles. The refresh token is kept in the credential store and
-/// the access token in memory. No result contains a token, an e-mail address or a Microsoft identifier.
-/// Every method may be called from any thread. A sign-out never waits for the network.
+/// Microsoft sessions of the launcher's profiles. Supports both public Entra OAuth (when `clientID`
+/// is non-empty) and Windows TokenBroker sign-in + Microsoft Store library sync (when `clientID` is
+/// empty). Persistent tokens stay in the credential store; short-lived tickets stay in memory. No
+/// result contains a token, PUID, e-mail address or Microsoft identifier. Every method may be called
+/// from any thread. A sign-out never waits for the network and keeps the device registration.
 class AccountManager {
 public:
     AccountManager(ClientConfiguration client, std::shared_ptr<CredentialStore> store,
@@ -21,10 +24,13 @@ public:
     AccountManager(const AccountManager&) = delete;
     AccountManager& operator=(const AccountManager&) = delete;
 
-    /// {attempt, url, callbackScheme, expiresIn}. Replaces the profile's previous attempt.
+    /// OAuth: {attempt, url, callbackScheme, expiresIn}.
+    /// TokenBroker: {attempt, mode: "token_broker", url, callbackScheme: "", headers, userAgent, expiresIn}.
     JSON begin(const std::string& profile);
-    /// Uses the attempt, whatever the outcome, and connects the profile.
-    JSON complete(const std::string& profile, const std::string& attempt, const std::string& callback,
+    /// OAuth: consumes the attempt and connects the profile using `callbackOrData` as redirect URL.
+    /// TokenBroker: exchanges `DAProperty` JSON; returns {status: "continue", attempt, mode, url, expiresIn}
+    /// for step-2 inlineauthurl, or the connected account JSON (+ status: "connected").
+    JSON complete(const std::string& profile, const std::string& attempt, const std::string& callbackOrData,
                   const Cancelled& cancelled = {});
     /// Ends the profile's attempt. With its identifier it also undoes one that had just connected, when
     /// the person went back before the app could show it.
@@ -33,6 +39,10 @@ public:
     /// Verifies the stored session, renewing it when it is about to expire or `renew` asks for it.
     /// `session_expired` and `account_changed` also delete it. Other failures keep it.
     JSON restore(const std::string& profile, bool renew = false, const Cancelled& cancelled = {});
+    /// Fetches purchased / Play Anywhere / Game Pass PC games as Ready Game JSON records.
+    /// Requires a TokenBroker session (`clientID` empty).
+    JSON library(const std::string& profile, const std::string& market = "US",
+                 const std::string& language = "en-US", const Cancelled& cancelled = {});
     /// {stored, accountID, displayName} without the network. Also true for a session of another client ID,
     /// which this one cannot use but can remove.
     JSON stored(const std::string& profile);
@@ -41,13 +51,18 @@ public:
 private:
     struct Profile;
     struct Record;
+    struct TokenBrokerRecord;
 
+    bool isTokenBroker() const { return client_.clientID.empty(); }
     std::shared_ptr<Profile> state(const std::string& profile);
     std::optional<Record> load(const std::string& profile, bool anyClient = false);
+    std::optional<TokenBrokerRecord> loadTokenBroker(const std::string& profile);
     void save(const std::string& profile, const Record& record);
+    void saveTokenBroker(const std::string& profile, const TokenBrokerRecord& record);
     static void forget(Profile& entry);
     void discard(const std::string& profile, Profile& entry);
     JSON describe(const Profile& entry) const;
+    LegacyToken ensureDeviceLocked(const Cancelled& cancelled, bool forceReauth = false);
 
     ClientConfiguration client_;
     std::shared_ptr<CredentialStore> store_;

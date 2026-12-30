@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The two storage tiers, a persistent one for the session and one in memory for short-lived tokens, follow
 // Xodus crates/xodus/src/tokens/manager.rs, commit 75c6fe755b245cfdb31086697c0d188e855c969a.
-// Copyright (C) the Xodus contributors. Modified in 2026 for Ready: one session per launcher profile, no
-// device registration, renewal and sign-out rules of a public OAuth client.
+// Copyright (C) the Xodus contributors. Modified in 2026 for Ready: dual-mode session management
+// supporting both public Entra OAuth (non-empty clientID) and Windows TokenBroker sign-in + Microsoft
+// Store library sync (empty clientID).
 #include <ready/xbox/AccountManager.hpp>
+#include <ready/xbox/StoreLibrary.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -13,11 +15,14 @@ namespace ready::xbox {
 namespace {
 constexpr std::int64_t attemptLifetime = 600;
 constexpr std::int64_t renewalMargin = 300;
+constexpr std::int64_t tokenBrokerCacheSeconds = 3600;
 
 struct Attempt {
     std::string id;
+    bool tokenBroker = false;
+    bool finish = false;
     Challenge challenge;
-    std::int64_t deadline;
+    std::int64_t deadline = 0;
 };
 
 [[noreturn]] void throwCancelled() {
@@ -37,7 +42,45 @@ std::string accountID(const std::string& subject) {
     }
     return text;
 }
+
+std::optional<LegacyToken> findPassportTBToken(const std::vector<LiveIssuedToken>& tokens) {
+    for (const auto& token : tokens) {
+        if (token.tokenType == "urn:passport:legacy" && !token.legacy.tokenXML.empty() &&
+            (token.legacy.keyName == kPassportTBScope || token.address == kPassportTBScope)) {
+            return token.legacy;
+        }
+    }
+    for (const auto& token : tokens) {
+        if (token.tokenType == "urn:passport:legacy" && !token.legacy.tokenXML.empty()) {
+            return token.legacy;
+        }
+    }
+    return std::nullopt;
 }
+
+// Serializes CredentialStore accesses with AccountManager::mutex_ without holding the mutex across HTTP.
+class SynchronizedStore final : public CredentialStore {
+public:
+    SynchronizedStore(std::mutex& mutex, CredentialStore& inner) : mutex_(mutex), inner_(inner) {}
+
+    std::optional<std::string> load(const std::string& account) override {
+        std::lock_guard lock(mutex_);
+        return inner_.load(account);
+    }
+    void save(const std::string& account, const std::string& secret) override {
+        std::lock_guard lock(mutex_);
+        inner_.save(account, secret);
+    }
+    void remove(const std::string& account) override {
+        std::lock_guard lock(mutex_);
+        inner_.remove(account);
+    }
+
+private:
+    std::mutex& mutex_;
+    CredentialStore& inner_;
+};
+}  // namespace
 
 struct AccountManager::Record {
     std::string subject;
@@ -46,6 +89,17 @@ struct AccountManager::Record {
     std::string refreshToken;
 
     std::string label() const { return gamertag.empty() ? name : gamertag; }
+};
+
+struct AccountManager::TokenBrokerRecord {
+    std::string puid;
+    std::string username;
+    std::string gamertag;
+    std::string xuid;
+    LegacyToken userToken;
+
+    // Never return the e-mail address in UI display names.
+    std::string label() const { return gamertag.empty() ? "Microsoft" : gamertag; }
 };
 
 struct AccountManager::Profile {
@@ -61,6 +115,7 @@ struct AccountManager::Profile {
     std::string accountID;
     std::string displayName;
     std::string accessToken;
+    bool tokenBrokerActive = false;
     std::int64_t expiresAt = 0;
     XboxAccess xbox;
 };
@@ -75,7 +130,7 @@ std::unique_lock<std::timed_mutex> waitForExchange(std::timed_mutex& mutex, cons
     }
     return lock;
 }
-}
+}  // namespace
 
 AccountManager::AccountManager(ClientConfiguration client, std::shared_ptr<CredentialStore> store,
                                Transport transport, Clock clock)
@@ -123,10 +178,58 @@ std::optional<AccountManager::Record> AccountManager::load(const std::string& pr
     return valid ? std::optional(std::move(record)) : std::nullopt;
 }
 
+std::optional<AccountManager::TokenBrokerRecord> AccountManager::loadTokenBroker(const std::string& profile) {
+    auto secret = store_->load(profile);
+    if (!secret) {
+        return std::nullopt;
+    }
+    const auto value = JSON::parse(*secret, nullptr, false);
+    wipe(*secret);
+    if (!value.is_object() || !value.contains("version") || value.at("version") != 2 ||
+        stringField(value, "mode") != "token_broker" || stringField(value, "profile") != profile) {
+        return std::nullopt;
+    }
+    const auto tokenJSON = value.find("userToken");
+    if (tokenJSON == value.end() || !tokenJSON->is_object()) {
+        return std::nullopt;
+    }
+    TokenBrokerRecord record{
+        stringField(value, "puid"),
+        stringField(value, "username"),
+        stringField(value, "gamertag"),
+        stringField(value, "xuid"),
+        LegacyToken::fromJSON(*tokenJSON),
+    };
+    if (record.puid.empty() || record.username.empty() || record.userToken.tokenXML.empty()) {
+        return std::nullopt;
+    }
+    return record;
+}
+
 void AccountManager::save(const std::string& profile, const Record& record) {
     auto secret = JSON{
         {"version", 1}, {"profile", profile}, {"clientID", client_.clientID}, {"subject", record.subject},
         {"name", record.name}, {"gamertag", record.gamertag}, {"refreshToken", record.refreshToken},
+    }.dump(-1, ' ', false, JSON::error_handler_t::replace);
+    try {
+        store_->save(profile, secret);
+    } catch (...) {
+        wipe(secret);
+        throw;
+    }
+    wipe(secret);
+}
+
+void AccountManager::saveTokenBroker(const std::string& profile, const TokenBrokerRecord& record) {
+    auto secret = JSON{
+        {"version", 2},
+        {"mode", "token_broker"},
+        {"profile", profile},
+        {"puid", record.puid},
+        {"username", record.username},
+        {"gamertag", record.gamertag},
+        {"xuid", record.xuid},
+        {"userToken", record.userToken.toJSON()},
     }.dump(-1, ' ', false, JSON::error_handler_t::replace);
     try {
         store_->save(profile, secret);
@@ -144,6 +247,7 @@ void AccountManager::discard(const std::string& profile, Profile& entry) {
 
 void AccountManager::forget(Profile& entry) {
     wipe(entry.accessToken);
+    entry.tokenBrokerActive = false;
     entry.connectedBy.clear();
     entry.accountID.clear();
     entry.displayName.clear();
@@ -158,14 +262,45 @@ JSON AccountManager::describe(const Profile& entry) const {
     } else {
         xbox["reason"] = entry.xbox.reason;
     }
-    return {{"accountID", entry.accountID}, {"displayName", entry.displayName},
-            {"expiresIn", std::max<std::int64_t>(0, entry.expiresAt - clock_())}, {"xbox", std::move(xbox)}};
+    JSON out{
+        {"accountID", entry.accountID},
+        {"displayName", entry.displayName},
+        {"expiresIn", std::max<std::int64_t>(0, entry.expiresAt - clock_())},
+        {"xbox", std::move(xbox)},
+    };
+    if (entry.tokenBrokerActive) {
+        out["mode"] = "token_broker";
+    }
+    return out;
+}
+
+LegacyToken AccountManager::ensureDeviceLocked(const Cancelled& cancelled, bool forceReauth) {
+    SynchronizedStore synced(mutex_, *store_);
+    return ensureDeviceToken(synced, transport_, clock_, cancelled, forceReauth);
 }
 
 JSON AccountManager::begin(const std::string& profile) {
-    client_.validate();
     const auto entry = state(profile);
-    Attempt attempt{randomToken(), Challenge::make(), clock_() + attemptLifetime};
+    if (isTokenBroker()) {
+        Attempt attempt{randomToken(), true, false, {}, clock_() + attemptLifetime};
+        JSON result{
+            {"attempt", attempt.id},
+            {"mode", "token_broker"},
+            {"url", tokenBrokerLoginURL()},
+            {"callbackScheme", ""},
+            {"headers", tokenBrokerLoginHeaders()},
+            {"userAgent", std::string(kTokenBrokerUserAgent)},
+            {"expiresIn", attemptLifetime},
+        };
+        std::lock_guard lock(mutex_);
+        (void)store_->load(profile);  // Verify keychain accessibility before opening WebView.
+        ++entry->attempts;
+        entry->attempt = std::move(attempt);
+        return result;
+    }
+
+    client_.validate();
+    Attempt attempt{randomToken(), false, false, Challenge::make(), clock_() + attemptLifetime};
     JSON result{{"attempt", attempt.id}, {"url", authorizationURL(client_, attempt.challenge)},
                 {"callbackScheme", client_.callbackScheme()}, {"expiresIn", attemptLifetime}};
     std::lock_guard lock(mutex_);
@@ -185,8 +320,8 @@ void AccountManager::cancel(const std::string& profile, const std::string& attem
     }
 }
 
-JSON AccountManager::complete(const std::string& profile, const std::string& attemptID, const std::string& callback,
-                              const Cancelled& cancelled) {
+JSON AccountManager::complete(const std::string& profile, const std::string& attemptID,
+                              const std::string& callbackOrData, const Cancelled& cancelled) {
     const auto entry = state(profile);
     std::optional<Attempt> attempt;
     std::uint64_t attempts, signOuts;
@@ -202,7 +337,84 @@ JSON AccountManager::complete(const std::string& profile, const std::string& att
     if (clock_() >= attempt->deadline) {
         throw Error("authorization_expired", "This sign-in is no longer active");
     }
-    const auto code = authorizationCode(client_, attempt->challenge, callback);
+
+    if (attempt->tokenBroker) {
+        const JSON payload = parseObject(callbackOrData);
+        const DAProperty da = DAProperty::fromJSON(payload);
+        const auto exchange = waitForExchange(entry->exchange, cancelled);
+        const LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+
+        LegacyToken daLegacy;
+        daLegacy.tokenXML = da.daToken;
+        daLegacy.lifetime.created = da.daStartTime;
+        daLegacy.lifetime.expires = da.daExpires;
+        std::vector<std::pair<std::string, bool>> scopes = {{std::string(kTokenBrokerUserAuthScope), true}};
+        if (attempt->finish) {
+            scopes.emplace_back(std::string(kPassportTBScope), false);
+        }
+        const auto outcome = exchangeUserToken(
+            daLegacy, da.username, deviceToken, da.stsInlineFlowToken, {},
+            kTokenBrokerClientID, scopes, transport_, clock_, cancelled);
+        if (outcome.isFault) {
+            if (!attempt->finish && !outcome.inlineAuthURL.empty() &&
+                isAllowedInlineAuthURL(outcome.inlineAuthURL)) {
+                std::lock_guard lock(mutex_);
+                if (entry->attempts != attempts || entry->signOuts != signOuts || (cancelled && cancelled())) {
+                    throwCancelled();
+                }
+                attempt->finish = true;
+                entry->attempt = std::move(attempt);
+                const std::int64_t remaining = std::max<std::int64_t>(0, entry->attempt->deadline - clock_());
+                return {
+                    {"status", "continue"},
+                    {"attempt", attemptID},
+                    {"mode", "token_broker"},
+                    {"url", outcome.inlineAuthURL},
+                    {"expiresIn", remaining},
+                };
+            }
+            throw Error("authorization_rejected", "Microsoft refused the sign-in");
+        }
+
+        auto tbToken = findPassportTBToken(outcome.tokens);
+        if (!tbToken) {
+            throw Error("invalid_response", "Microsoft did not return a persistent session token");
+        }
+
+        XboxAccess xbox{false, "not_requested", {}, {}};
+        if (client_.xboxLive) {
+            try {
+                const auto [compactTicket, rpsTicket] =
+                    requestXboxLiveTicket(*tbToken, da.username, deviceToken, transport_, clock_, cancelled);
+                (void)compactTicket;
+                xbox = requestXboxAccessFromTicket(rpsTicket, transport_, cancelled);
+            } catch (const Error& err) {
+                if (err.code == "cancelled") throw;
+                xbox = {false, "service_unavailable", {}, {}};
+            }
+        }
+
+        std::lock_guard lock(mutex_);
+        if (entry->attempts != attempts || entry->signOuts != signOuts || (cancelled && cancelled())) {
+            throwCancelled();
+        }
+        TokenBrokerRecord record{da.puid, da.username, xbox.gamertag, xbox.xuid, std::move(*tbToken)};
+        saveTokenBroker(profile, record);
+        wipe(record.userToken.tokenXML);
+        wipe(entry->accessToken);
+        entry->tokenBrokerActive = true;
+        entry->accountID = accountID("tb:" + record.puid);
+        entry->displayName = record.label();
+        const std::int64_t parsedExpiry = parseISO8601(record.userToken.lifetime.expires);
+        entry->expiresAt = parsedExpiry > 0 ? parsedExpiry : clock_() + tokenBrokerCacheSeconds;
+        entry->xbox = std::move(xbox);
+        entry->connectedBy = attemptID;
+        JSON result = describe(*entry);
+        result["status"] = "connected";
+        return result;
+    }
+
+    const auto code = authorizationCode(client_, attempt->challenge, callbackOrData);
     const auto exchange = waitForExchange(entry->exchange, cancelled);
     auto tokens = redeemCode(client_, attempt->challenge, code, transport_, clock_, cancelled);
     if (tokens.refreshToken.empty()) {
@@ -210,7 +422,7 @@ JSON AccountManager::complete(const std::string& profile, const std::string& att
     }
     const auto identity = identities_.verify(tokens.identityToken, client_.clientID, attempt->challenge.nonce, cancelled);
     auto xbox = client_.xboxLive ? requestXboxAccess(tokens.accessToken, transport_, cancelled)
-                                 : XboxAccess{false, "not_requested", {}};
+                                 : XboxAccess{false, "not_requested", {}, {}};
 
     std::lock_guard lock(mutex_);
     // The person went back, started again or signed out meanwhile.
@@ -221,6 +433,7 @@ JSON AccountManager::complete(const std::string& profile, const std::string& att
     save(profile, record);
     wipe(record.refreshToken);
     wipe(entry->accessToken);
+    entry->tokenBrokerActive = false;
     entry->accountID = accountID(record.subject);
     entry->displayName = record.label();
     entry->accessToken = std::move(tokens.accessToken);
@@ -231,10 +444,70 @@ JSON AccountManager::complete(const std::string& profile, const std::string& att
 }
 
 JSON AccountManager::restore(const std::string& profile, bool renew, const Cancelled& cancelled) {
-    client_.validate();
     const auto entry = state(profile);
     const auto exchange = waitForExchange(entry->exchange, cancelled);
 
+    if (isTokenBroker()) {
+        std::optional<TokenBrokerRecord> record;
+        std::uint64_t signOuts;
+        {
+            std::lock_guard lock(mutex_);
+            signOuts = entry->signOuts;
+            const bool current = !renew && entry->tokenBrokerActive && entry->expiresAt - renewalMargin > clock_();
+            const bool answered = entry->xbox.available ||
+                (!entry->xbox.reason.empty() && entry->xbox.reason != "service_unavailable");
+            if (current && answered) {
+                return describe(*entry);
+            }
+            record = loadTokenBroker(profile);
+            if (!record) {
+                forget(*entry);
+                throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+            }
+        }
+
+        LegacyToken deviceToken;
+        XboxAccess xbox{false, "not_requested", {}, {}};
+        try {
+            deviceToken = ensureDeviceLocked(cancelled, renew);
+            if (client_.xboxLive) {
+                const auto [compactTicket, rpsTicket] =
+                    requestXboxLiveTicket(record->userToken, record->username, deviceToken,
+                                          transport_, clock_, cancelled);
+                (void)compactTicket;
+                xbox = requestXboxAccessFromTicket(rpsTicket, transport_, cancelled);
+            }
+        } catch (const Error& error) {
+            if (error.code == "session_expired") {
+                std::lock_guard lock(mutex_);
+                if (entry->signOuts == signOuts) {
+                    discard(profile, *entry);
+                }
+            }
+            throw;
+        }
+
+        std::lock_guard lock(mutex_);
+        if (entry->signOuts != signOuts) {
+            throwCancelled();
+        }
+        if (xbox.reason != "service_unavailable" &&
+            (record->gamertag != xbox.gamertag || record->xuid != xbox.xuid)) {
+            record->gamertag = xbox.gamertag;
+            record->xuid = xbox.xuid;
+            saveTokenBroker(profile, *record);
+        }
+        entry->tokenBrokerActive = true;
+        entry->accountID = accountID("tb:" + record->puid);
+        entry->displayName = record->label();
+        const std::int64_t parsedExpiry = parseISO8601(record->userToken.lifetime.expires);
+        entry->expiresAt = parsedExpiry > 0 ? parsedExpiry : clock_() + tokenBrokerCacheSeconds;
+        entry->xbox = std::move(xbox);
+        wipe(record->userToken.tokenXML);
+        return describe(*entry);
+    }
+
+    client_.validate();
     std::optional<Record> record;
     std::string accessToken;
     std::uint64_t signOuts;
@@ -289,6 +562,7 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
         save(profile, *record);
         entry->connectedBy.clear();
         wipe(entry->accessToken);
+        entry->tokenBrokerActive = false;
         entry->accessToken = std::move(tokens.accessToken);
         entry->expiresAt = tokens.expiresAt;
         entry->accountID = accountID(record->subject);
@@ -297,7 +571,7 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
     }
 
     auto xbox = client_.xboxLive ? requestXboxAccess(accessToken, transport_, cancelled)
-                                 : XboxAccess{false, "not_requested", {}};
+                                 : XboxAccess{false, "not_requested", {}, {}};
     wipe(accessToken);
     std::lock_guard lock(mutex_);
     if (entry->signOuts != signOuts) {
@@ -314,9 +588,55 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
     return describe(*entry);
 }
 
+JSON AccountManager::library(const std::string& profile, const std::string& market,
+                             const std::string& language, const Cancelled& cancelled) {
+    if (!isTokenBroker()) {
+        throw Error("unsupported_operation", "Microsoft Store library requires TokenBroker sign-in");
+    }
+    const auto entry = state(profile);
+    const auto exchange = waitForExchange(entry->exchange, cancelled);
+    std::optional<TokenBrokerRecord> record;
+    std::uint64_t signOuts;
+    {
+        std::lock_guard lock(mutex_);
+        signOuts = entry->signOuts;
+        record = loadTokenBroker(profile);
+        if (!record) {
+            forget(*entry);
+            throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+        }
+    }
+
+    LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+    StoreTickets tickets;
+    try {
+        tickets = requestStoreTickets(record->userToken, record->username, record->puid,
+                                      deviceToken, transport_, clock_, cancelled);
+    } catch (const Error& err) {
+        if (err.code == "session_expired") {
+            std::lock_guard lock(mutex_);
+            if (entry->signOuts == signOuts) {
+                discard(profile, *entry);
+            }
+        }
+        throw;
+    }
+    wipe(record->userToken.tokenXML);
+
+    auto result = syncXboxLibrary(tickets, market, language, transport_, clock_, cancelled);
+    wipe(tickets.device);
+    wipe(tickets.user);
+    return result;
+}
+
 JSON AccountManager::stored(const std::string& profile) {
     state(profile);
     std::lock_guard lock(mutex_);
+    if (auto tb = loadTokenBroker(profile)) {
+        wipe(tb->userToken.tokenXML);
+        return {{"stored", true}, {"accountID", accountID("tb:" + tb->puid)},
+                {"displayName", tb->label()}, {"mode", "token_broker"}};
+    }
     auto record = load(profile, true);
     if (!record) {
         return {{"stored", false}};

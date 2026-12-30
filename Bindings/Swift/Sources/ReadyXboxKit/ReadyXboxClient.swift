@@ -14,18 +14,26 @@ public struct ReadyXboxError: Error, LocalizedError, Equatable, Sendable {
   public var errorDescription: String? { message }
 }
 
-/// One Microsoft sign-in page. Its answer arrives at an address with `callbackScheme`.
+/// One Microsoft sign-in page. For Entra OAuth its answer arrives at `callbackScheme`.
+/// For TokenBroker mode `mode == "token_broker"` and the page must open in WKWebView with `headers` and `userAgent`.
 public struct ReadyXboxSignIn: Equatable, Sendable {
   public let attempt: String
   public let url: URL
   public let callbackScheme: String
   public let expiresIn: TimeInterval
+  public let mode: String
+  public let headers: [String: String]
+  public let userAgent: String?
 
-  public init(attempt: String, url: URL, callbackScheme: String, expiresIn: TimeInterval) {
+  public init(attempt: String, url: URL, callbackScheme: String, expiresIn: TimeInterval,
+              mode: String = "oauth", headers: [String: String] = [:], userAgent: String? = nil) {
     self.attempt = attempt
     self.url = url
     self.callbackScheme = callbackScheme
     self.expiresIn = expiresIn
+    self.mode = mode
+    self.headers = headers
+    self.userAgent = userAgent
   }
 }
 
@@ -48,6 +56,11 @@ public struct ReadyXboxAccount: Equatable, Sendable {
     self.expiresIn = expiresIn
     self.xbox = xbox
   }
+}
+
+public enum ReadyXboxCompleteOutcome: Equatable, Sendable {
+  case connected(ReadyXboxAccount)
+  case continueSignIn(attempt: String, url: URL, expiresIn: TimeInterval)
 }
 
 /// Requests block: use a background thread. Tokens stay in the framework and in the keychain.
@@ -83,13 +96,36 @@ public final class ReadyXboxClient: @unchecked Sendable {
     guard let attempt = value["attempt"] as? String, let url = (value["url"] as? String).flatMap(URL.init(string:)),
           let scheme = value["callbackScheme"] as? String, let expiry = value["expiresIn"] as? Double
     else { throw Self.invalidResponse }
-    return ReadyXboxSignIn(attempt: attempt, url: url, callbackScheme: scheme, expiresIn: expiry)
+    let mode = value["mode"] as? String ?? "oauth"
+    let headers = value["headers"] as? [String: String] ?? [:]
+    let userAgent = value["userAgent"] as? String
+    return ReadyXboxSignIn(attempt: attempt, url: url, callbackScheme: scheme, expiresIn: expiry,
+                           mode: mode, headers: headers, userAgent: userAgent)
   }
 
   public func completeSignIn(profile: UUID, attempt: String, callback: URL,
                              cancelled: Cancelled? = nil) throws -> ReadyXboxAccount {
     try account(request("sign_in_complete", profile: profile,
                         options: ["attempt": attempt, "callback": callback.absoluteString], cancelled: cancelled))
+  }
+
+  public func completeTokenBrokerSignIn(profile: UUID, attempt: String, data: String,
+                                        cancelled: Cancelled? = nil) throws -> ReadyXboxCompleteOutcome {
+    let value = try request("sign_in_complete", profile: profile,
+                            options: ["attempt": attempt, "data": data], cancelled: cancelled)
+    if value["status"] as? String == "continue" {
+      guard let nextAttempt = value["attempt"] as? String,
+            let url = (value["url"] as? String).flatMap(URL.init(string:)),
+            let expiry = value["expiresIn"] as? Double
+      else { throw Self.invalidResponse }
+      return .continueSignIn(attempt: nextAttempt, url: url, expiresIn: expiry)
+    }
+    return .connected(try account(value))
+  }
+
+  public func library(profile: UUID, market: String = "US", language: String = "en-US",
+                      cancelled: Cancelled? = nil) throws -> [String: Any] {
+    try request("library", profile: profile, options: ["market": market, "language": language], cancelled: cancelled)
   }
 
   /// With its identifier, also undoes an attempt that connected before the person went back.

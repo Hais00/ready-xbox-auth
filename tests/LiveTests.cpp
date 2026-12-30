@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include <ready/xbox/AccountManager.hpp>
+#include <ready/xbox/LiveAuth.hpp>
+#include <ready/xbox/StoreLibrary.hpp>
+
+#include <CommonCrypto/CommonCryptor.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace ready::xbox;
+
+namespace {
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << "\n";
+        std::exit(1);
+    }
+}
+
+void writeLE32(std::uint8_t* p, std::uint32_t v) {
+    p[0] = static_cast<std::uint8_t>(v & 0xffu);
+    p[1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
+}
+
+std::uint32_t readLE32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+std::array<std::uint8_t, 16> splKeyFromSchedule(const std::uint32_t ks[58]) {
+    std::array<std::uint8_t, 16> key{};
+    writeLE32(key.data() + 0, ks[46] ^ ks[56] ^ 0xE20DF371u ^ 0xCCB22FE6u);
+    writeLE32(key.data() + 4, ks[36] ^ ks[47] ^ 0xDF080E39u);
+    writeLE32(key.data() + 8, ks[40] ^ ks[51] ^ 0x6D09B2F5u ^ 0x2AE17AB9u);
+    writeLE32(key.data() + 12, ks[30] ^ ks[41] ^ 0x37288CECu);
+    return key;
+}
+
+std::vector<std::uint8_t> aes128CBCEncryptZeroIV(const std::uint32_t ks[58],
+                                                 const std::uint8_t* data, std::size_t len) {
+    const auto key = splKeyFromSchedule(ks);
+    const std::array<std::uint8_t, 16> iv{};
+    std::vector<std::uint8_t> out(len, 0);
+    std::size_t moved = 0;
+    const auto status = CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, key.data(), key.size(),
+                                iv.data(), data, len, out.data(), out.size(), &moved);
+    check(status == kCCSuccess && moved == len, "AES-128-CBC encrypt");
+    return out;
+}
+
+std::vector<std::uint8_t> makeClepHmacStateB64Bytes(const std::array<std::uint8_t, 32>& secret) {
+    std::uint32_t ks[58]{};
+    for (std::uint32_t i = 0; i < 58; ++i) ks[i] = 0x10203040u + i * 17u;
+    std::array<std::uint8_t, 48> plain{};
+    std::memcpy(plain.data() + 12, secret.data(), secret.size());
+    const auto enc = aes128CBCEncryptZeroIV(ks, plain.data(), plain.size());
+
+    std::vector<std::uint8_t> state(4096, 0);
+    writeLE32(state.data(), 4u);
+    std::memcpy(state.data() + 4, enc.data(), enc.size());
+    for (std::size_t i = 0; i < 58; ++i) writeLE32(state.data() + 52 + i * 4, ks[i]);
+    return state;
+}
+
+std::string makeClepHmacStateBase64(const std::array<std::uint8_t, 32>& secret) {
+    const auto raw = makeClepHmacStateB64Bytes(secret);
+    return base64(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()));
+}
+
+// Parse ASN.1 DER length and integers from Security.framework PKCS#1 RSAPrivateKey DER.
+std::size_t readDERLen(const std::uint8_t* data, std::size_t size, std::size_t& pos) {
+    check(pos < size, "DER length byte");
+    std::uint8_t b = data[pos++];
+    if ((b & 0x80u) == 0) return b;
+    std::size_t count = b & 0x7fu;
+    check(count > 0 && count <= 4 && pos + count <= size, "DER long length");
+    std::size_t len = 0;
+    for (std::size_t i = 0; i < count; ++i) len = (len << 8) | data[pos++];
+    return len;
+}
+
+std::vector<std::uint8_t> readDERInt(const std::uint8_t* data, std::size_t size, std::size_t& pos) {
+    check(pos < size && data[pos++] == 0x02, "DER integer tag");
+    std::size_t len = readDERLen(data, size, pos);
+    check(pos + len <= size, "DER integer bounds");
+    std::vector<std::uint8_t> out(data + pos, data + pos + len);
+    pos += len;
+    if (!out.empty() && out[0] == 0x00) out.erase(out.begin());
+    return out;
+}
+
+struct GeneratedRSA {
+    SecKeyRef priv = nullptr;
+    SecKeyRef pub = nullptr;
+    std::vector<std::uint8_t> rsa2Blob;
+    ~GeneratedRSA() {
+        if (priv) CFRelease(priv);
+        if (pub) CFRelease(pub);
+    }
+};
+
+GeneratedRSA makeRealRSA2048() {
+    GeneratedRSA res;
+    int bits = 2048;
+    CFNumberRef keySize = CFNumberCreate(nullptr, kCFNumberIntType, &bits);
+    const void* keys[] = {kSecAttrKeyType, kSecAttrKeySizeInBits};
+    const void* vals[] = {kSecAttrKeyTypeRSA, keySize};
+    CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 2,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    CFErrorRef err = nullptr;
+    res.priv = SecKeyCreateRandomKey(attrs, &err);
+    CFRelease(attrs);
+    CFRelease(keySize);
+    check(res.priv != nullptr, "SecKeyCreateRandomKey RSA-2048");
+    res.pub = SecKeyCopyPublicKey(res.priv);
+    check(res.pub != nullptr, "SecKeyCopyPublicKey");
+
+    CFDataRef ext = SecKeyCopyExternalRepresentation(res.priv, &err);
+    check(ext != nullptr, "SecKeyCopyExternalRepresentation");
+    const auto* bytes = CFDataGetBytePtr(ext);
+    const std::size_t len = static_cast<std::size_t>(CFDataGetLength(ext));
+    std::size_t pos = 0;
+    check(bytes[pos++] == 0x30, "PKCS#1 sequence");
+    (void)readDERLen(bytes, len, pos);
+    (void)readDERInt(bytes, len, pos);  // version
+    auto n = readDERInt(bytes, len, pos);
+    auto e = readDERInt(bytes, len, pos);
+    (void)readDERInt(bytes, len, pos);  // d
+    auto p = readDERInt(bytes, len, pos);
+    auto q = readDERInt(bytes, len, pos);
+    CFRelease(ext);
+
+    res.rsa2Blob.resize(24 + e.size() + n.size() + p.size() + q.size(), 0);
+    writeLE32(res.rsa2Blob.data() + 0, 0x32415352u);  // "RSA2"
+    writeLE32(res.rsa2Blob.data() + 4, 2048u);
+    writeLE32(res.rsa2Blob.data() + 8, static_cast<std::uint32_t>(e.size()));
+    writeLE32(res.rsa2Blob.data() + 12, static_cast<std::uint32_t>(n.size()));
+    writeLE32(res.rsa2Blob.data() + 16, static_cast<std::uint32_t>(p.size()));
+    writeLE32(res.rsa2Blob.data() + 20, static_cast<std::uint32_t>(q.size()));
+    std::size_t off = 24;
+    std::memcpy(res.rsa2Blob.data() + off, e.data(), e.size()); off += e.size();
+    std::memcpy(res.rsa2Blob.data() + off, n.data(), n.size()); off += n.size();
+    std::memcpy(res.rsa2Blob.data() + off, p.data(), p.size()); off += p.size();
+    std::memcpy(res.rsa2Blob.data() + off, q.data(), q.size());
+    return res;
+}
+
+std::string makeSPLicenseBase64(const std::vector<std::uint8_t>& rsaBlob, const std::string& deviceIDBytes) {
+    std::array<std::uint8_t, 544> plain{};
+    check(rsaBlob.size() <= plain.size(), "RSA2 blob fits in 544 bytes");
+    std::memcpy(plain.data(), rsaBlob.data(), rsaBlob.size());
+    std::uint32_t ks[58]{};
+    for (std::uint32_t i = 0; i < 58; ++i) ks[i] = 0x55aa0001u ^ (i * 2654435761u);
+    const auto enc = aes128CBCEncryptZeroIV(ks, plain.data(), plain.size());
+
+    std::array<std::uint8_t, 4096> signState{};
+    writeLE32(signState.data(), 4u);
+    std::memcpy(signState.data() + 4, enc.data(), enc.size());
+    for (std::size_t i = 0; i < 58; ++i) writeLE32(signState.data() + 548 + i * 4, ks[i]);
+
+    std::vector<std::uint8_t> sp;
+    sp.resize(8, 0);  // header + offset
+    // BlockId::LicenseDeviceId = 0xd2
+    std::uint8_t tlv[8]{};
+    writeLE32(tlv, 0xd2u);
+    writeLE32(tlv + 4, static_cast<std::uint32_t>(deviceIDBytes.size()));
+    sp.insert(sp.end(), tlv, tlv + 8);
+    sp.insert(sp.end(), deviceIDBytes.begin(), deviceIDBytes.end());
+    // BlockId::ClepSignState = 0x12d
+    writeLE32(tlv, 0x12du);
+    writeLE32(tlv + 4, static_cast<std::uint32_t>(signState.size()));
+    sp.insert(sp.end(), tlv, tlv + 8);
+    sp.insert(sp.end(), signState.begin(), signState.end());
+    return base64(std::string_view(reinterpret_cast<const char*>(sp.data()), sp.size()));
+}
+
+void testCLEPRoundTrip() {
+    std::array<std::uint8_t, 256> smbios{};
+    std::array<std::uint8_t, 64> disk{};
+    const std::string sample = "SMBIOS-TEST-DATA";
+    std::memcpy(smbios.data(), sample.data(), sample.size());
+    disk.fill(7u);
+
+    auto [v2, v4] = buildLicenseChallenge(smbios, disk);
+    clepDeobfuscate(v2);
+    clepDeobfuscate(v4);
+
+    check(readLE32(v2.data()) == 2u, "CLEPv2 version");
+    check(std::memcmp(v2.data() + 4, smbios.data(), smbios.size()) == 0, "CLEPv2 smbios");
+    check(std::memcmp(v2.data() + 260, disk.data(), disk.size()) == 0, "CLEPv2 disk");
+    check(v2[328] == 1u, "CLEPv2 always_1");
+
+    check(readLE32(v4.data()) == 4u, "CLEPv4 version");
+    check(std::memcmp(v4.data() + 4, smbios.data(), smbios.size()) == 0, "CLEPv4 smbios");
+    check(std::memcmp(v4.data() + 260, disk.data(), disk.size()) == 0, "CLEPv4 disk");
+    check(readLE32(v4.data() + 1231) == 1u, "CLEPv4 debugger_not_present");
+
+    const auto components = probeProvisionComponents();
+    check(components.size() == 10, "probeProvisionComponents count");
+}
+
+void testSPLicenseAndBCryptRSA() {
+    auto rsa = makeRealRSA2048();
+    const std::string spB64 = makeSPLicenseBase64(rsa.rsa2Blob, "dev123");
+    const SPLicenseData parsed = parseSPLicenseBase64(spB64);
+    check(parsed.clepSignState.has_value(), "SPLicense contains ClepSignState");
+    check(!parsed.deviceID.empty(), "SPLicense contains deviceID");
+
+    const auto decryptedRSA = decryptClepSignStateRSA(*parsed.clepSignState);
+    check(std::memcmp(decryptedRSA.data(), rsa.rsa2Blob.data(), rsa.rsa2Blob.size()) == 0,
+          "ClepSignState decrypted RSA blob matches");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string pkcs1 = bcryptRSAPrivateToPKCS1DER(decryptedRSA.data(), decryptedRSA.size());
+    const std::string msg = "ready-xbox-rsa-2048-signing-test";
+    const std::string sig = signRSASHA256PKCS1DER(pkcs1, msg);
+    const auto t1 = std::chrono::steady_clock::now();
+    std::cout << "RSA-2048 BCrypt->PKCS1->sign took "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << " ms\n";
+
+    CFDataRef msgData = CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(msg.data()), static_cast<CFIndex>(msg.size()));
+    CFDataRef sigData = CFDataCreate(nullptr, reinterpret_cast<const UInt8*>(sig.data()), static_cast<CFIndex>(sig.size()));
+    CFErrorRef err = nullptr;
+    const Boolean verified = SecKeyVerifySignature(
+        rsa.pub, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256, msgData, sigData, &err);
+    CFRelease(msgData);
+    CFRelease(sigData);
+    check(verified == TRUE, "SecKeyVerifySignature validates BCrypt RSA-2048 signature");
+
+    std::array<std::uint8_t, 32> secret{};
+    for (std::size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<std::uint8_t>(i + 1);
+    const std::string hmacStateB64 = makeClepHmacStateBase64(secret);
+    const auto recovered = decryptClepHmacSecret(hmacStateB64);
+    check(recovered == secret, "ClepHmacState decrypt matches secret");
+}
+
+void testAESAndXMLDSig() {
+    std::array<std::uint8_t, 32> key{};
+    std::array<std::uint8_t, 16> iv{};
+    for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(i * 3 + 1);
+    for (std::size_t i = 0; i < 16; ++i) iv[i] = static_cast<std::uint8_t>(i + 9);
+
+    bool threwShort = false;
+    try {
+        (void)aes256CBCDecrypt(std::string(15, '\0'), key);
+    } catch (const Error&) {
+        threwShort = true;
+    }
+    check(threwShort, "rejects AES payload shorter than 16-byte IV");
+
+    const std::string bigPlain(9000, 'x');
+    const std::string cipher = aes256CBCEncrypt(bigPlain, key, iv);
+    const std::string decoded = aes256CBCDecrypt(cipher, key);
+    check(decoded == bigPlain, "AES-256-CBC round-trips plaintext > 8 KiB");
+
+    std::array<std::uint8_t, 32> nonce{};
+    nonce.fill(0x42);
+    const std::string unsignedXML =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\""
+        " xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\""
+        " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\">"
+        "<s:Header><wsse:Security>"
+        "<wsu:Timestamp wsu:Id=\"Timestamp\"><wsu:Created>2026-01-01T00:00:00Z</wsu:Created></wsu:Timestamp>"
+        "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\">"
+        "<SignedInfo>"
+        "<CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>"
+        "<SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#hmac-sha256\"/>"
+        "<Reference URI=\"#Timestamp\"><Transforms><Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></Transforms>"
+        "<DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><DigestValue/></Reference>"
+        "</SignedInfo><SignatureValue/></Signature></wsse:Security></s:Header><s:Body/></s:Envelope>";
+    const std::string signedXML = signRSTXML(unsignedXML, false, {}, key, nonce);
+    const std::string nonceB64 = base64(std::string_view(reinterpret_cast<const char*>(nonce.data()), nonce.size()));
+    check(verifyRSTXMLSignature(signedXML, false, key, nonceB64), "verify signed XML-DSig");
+    std::string tampered = signedXML;
+    const auto pos = tampered.find("2026-01-01");
+    check(pos != std::string::npos, "find timestamp");
+    tampered[pos + 3] = '7';
+    check(!verifyRSTXMLSignature(tampered, false, key, nonceB64), "reject tampered XML-DSig");
+
+    check(isAllowedInlineAuthURL("https://login.live.com/oauth20_authorize.srf?x=1"), "allow login.live.com");
+    check(isAllowedInlineAuthURL("https://account.live.com/proofs/Manage"), "allow account.live.com");
+    check(!isAllowedInlineAuthURL("http://login.live.com/a"), "reject http inline URL");
+    check(!isAllowedInlineAuthURL("https://evil.example/login.live.com"), "reject evil host");
+    check(!isAllowedInlineAuthURL("https://user@login.live.com/a"), "reject userinfo");
+}
+
+void testStoreHelpers() {
+    const JSON recent = JSON::parse(
+        R"([{"siglId":"06323672-b8c8-43cc-b0de-32d5a9834749"},{"id":"9NBLGGH4R315"},{"id":"bad"},{"id":"9NBLGGH4R315"},{"id":"9P4D0K92BM7V"}])");
+    const auto ids = parseRecentGamePassIDs(recent);
+    check(ids.size() == 2 && ids[0] == "9NBLGGH4R315" && ids[1] == "9P4D0K92BM7V", "recent IDs");
+    check(parseXboxXUID(JSON::parse(R"({"profileUsers":[{"id":"2535432109876543"}]})")) == "2535432109876543", "xuid");
+    check(parseXboxXUID(JSON::parse(R"({"profileUsers":[{"id":"abc"}]})")).empty(), "invalid xuid");
+
+    const JSON bundle = JSON::parse(R"({"DisplaySkuAvailabilities":[
+      {"Sku":{"SkuType":"full","Properties":{"IsTrial":false,"BundledSkus":[{"BigId":"9nblggh4r315"},{"BigId":"x"}]}}},
+      {"Sku":{"SkuType":"trial","Properties":{"IsTrial":false,"BundledSkus":[{"BigId":"9P4D0K92BM7V"}]}}},
+      {"Sku":{"Properties":{"IsTrial":false,"IsPreOrder":true,"BundledSkus":[{"BigId":"9WZDNCRFJ3TJ"}]}}}
+    ]})");
+    const auto children = extractBundleChildren(bundle);
+    check(children.size() == 1 && children[0] == "9NBLGGH4R315", "bundle children");
+
+    const JSON addonProd = JSON::parse(R"({
+      "ProductId":"9nexpansion1","ProductType":"Durable",
+      "LocalizedProperties":[{"ProductTitle":" Deep Expansion ","Images":[{"ImagePurpose":"BoxArt","Width":20,"Uri":"//img.test/a.png"}]}],
+      "MarketProperties":[{"RelatedProducts":[{"RelationshipType":"addOnParent","RelatedProductId":"9nblggh4r315"}]}],
+      "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"IsTrial":false,"Packages":[{"PackageFormat":"MSIXVC","Architectures":["x64"],"PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]
+    })");
+    std::string parent;
+    const JSON addon = describeStoreAddon(addonProd, parent);
+    check(parent == "9NBLGGH4R315" && addon["productId"] == "9NEXPANSION1" && addon["content"] == true &&
+          addon["image"] == "https://img.test/a.png", "describeStoreAddon");
+}
+
+void testTokenBrokerEndToEndAndLibrary() {
+    auto rsa = makeRealRSA2048();
+    const std::string spB64 = makeSPLicenseBase64(rsa.rsa2Blob, "dev123");
+    std::array<std::uint8_t, 32> deviceSecret{};
+    deviceSecret.fill(0x33);
+    const std::string clepHmacB64 = makeClepHmacStateBase64(deviceSecret);
+    auto store = std::make_shared<MemoryStore>();
+    std::int64_t now = 1767225600;  // 2026-01-01T00:00:00Z
+    auto clock = [&] { return now; };
+
+    int rstCount = 0;
+    int collectionsPage = 0;
+    bool sawDelegatedXboxTicket = false;
+    bool sawRawStoreTickets = false;
+    bool sawDeviceAdd = false;
+
+    auto makeEncryptedEnvelope = [&](const std::string& bodyXML, const std::string& ppXML = {}) {
+        const std::string nonceRaw(32, '\x55');
+        const std::string nonceB64 = base64(nonceRaw);
+        const auto derived = sp800108DeriveKey(
+            deviceSecret.data(), deviceSecret.size(),
+            "WS-SecureConversationWS-SecureConversation",
+            reinterpret_cast<const std::uint8_t*>(nonceRaw.data()), nonceRaw.size());
+        std::array<std::uint8_t, 16> iv{};
+        iv.fill(0x11);
+        const std::string bodyEnc = base64(aes256CBCEncrypt(bodyXML, derived, iv));
+        std::string ppPart;
+        if (!ppXML.empty()) {
+            const std::string ppEnc = base64(aes256CBCEncrypt(ppXML, derived, iv));
+            ppPart = "<psf:EncryptedPP><EncryptedData>"
+                     "<ds:KeyInfo><wsse:SecurityTokenReference><wsse:Reference URI=\"#RespKey\"/></wsse:SecurityTokenReference></ds:KeyInfo>"
+                     "<CipherData><CipherValue>" + ppEnc + "</CipherValue></CipherData></EncryptedData></psf:EncryptedPP>";
+        }
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+               "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\""
+               " xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\""
+               " xmlns:wssc=\"http://schemas.xmlsoap.org/ws/2005/02/sc\""
+               " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\""
+               " xmlns:psf=\"http://schemas.microsoft.com/Passport/SoapServices/PPCRL\""
+               " xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+               "<s:Header><wsse:Security><wssc:DerivedKeyToken wsu:Id=\"RespKey\"><wssc:Nonce>" + nonceB64 +
+               "</wssc:Nonce></wssc:DerivedKeyToken></wsse:Security>" + ppPart + "</s:Header>"
+               "<s:Body><EncryptedData>"
+               "<ds:KeyInfo><wsse:SecurityTokenReference><wsse:Reference URI=\"#RespKey\"/></wsse:SecurityTokenReference></ds:KeyInfo>"
+               "<CipherData><CipherValue>" + bodyEnc + "</CipherValue></CipherData></EncryptedData></s:Body></s:Envelope>";
+    };
+
+    Transport transport = [&](const HTTPRequest& req) -> HTTPResponse {
+        if (req.url == "https://login.live.com/ppsecure/deviceaddcredential.srf") {
+            sawDeviceAdd = true;
+            return {200,
+                "<?xml version=\"1.0\"?><DeviceAddResponse Success=\"true\">"
+                "<puid>0003</puid><HWDeviceID>hwid-1</HWDeviceID>"
+                "<License><SPLicenseBlock>" + spB64 + "</SPLicenseBlock>"
+                "<Binding Binding_Type=\"Device\"><DeviceID>dev-id-1</DeviceID></Binding></License>"
+                "</DeviceAddResponse>"};
+        }
+        if (req.url == "https://login.live.com/RST2.srf") {
+            ++rstCount;
+            if (rstCount == 1) {
+                // Device RSA auth -> returns EncryptedData + ClepHmacState BinarySecret.
+                return {200,
+                    "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\""
+                    " xmlns:wst=\"http://schemas.xmlsoap.org/ws/2005/02/trust\""
+                    " xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\""
+                    " xmlns:wsa=\"http://www.w3.org/2005/08/addressing\""
+                    " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\""
+                    " xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                    "<s:Header/><s:Body><wst:RequestSecurityTokenResponse>"
+                    "<wst:TokenType>urn:passport:legacy</wst:TokenType>"
+                    "<wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo>"
+                    "<wst:Lifetime><wsu:Created>2026-01-01T00:00:00Z</wsu:Created><wsu:Expires>2026-01-02T00:00:00Z</wsu:Expires></wst:Lifetime>"
+                    "<wst:RequestedSecurityToken><EncryptedData Id=\"devicesoftware\" xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+                    "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#tripledes-cbc\"/>"
+                    "<ds:KeyInfo><ds:KeyName>http://Passport.NET/STS</ds:KeyName></ds:KeyInfo>"
+                    "<CipherData><CipherValue>DEVTOKEN</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken>"
+                    "<wst:RequestedProofToken><wst:BinarySecret>" + clepHmacB64 + "</wst:BinarySecret></wst:RequestedProofToken>"
+                    "</wst:RequestSecurityTokenResponse></s:Body></s:Envelope>"};
+            }
+            if (rstCount == 2) {
+                // Step 1 of TokenBroker exchange -> Fault with inlineauthurl.
+                return {200, makeEncryptedEnvelope(
+                    "<s:Fault/>",
+                    "<psf:pp xmlns:psf=\"http://schemas.microsoft.com/Passport/SoapServices/PPCRL\">"
+                    "<psf:inlineauthurl>https://login.live.com/ppsecure/inline2.srf?step=2</psf:inlineauthurl>"
+                    "<psf:reqstatus>0x80048823</psf:reqstatus></psf:pp>")};
+            }
+            if (rstCount == 3) {
+                // Step 2 of TokenBroker exchange -> persistent Passport.NET/tb legacy token.
+                check(req.body.find("http://Passport.NET/tb") != std::string::npos, "step 2 requests tb scope");
+                return {200, makeEncryptedEnvelope(
+                    "<wst:RequestSecurityTokenResponseCollection xmlns:wst=\"http://schemas.xmlsoap.org/ws/2005/02/trust\""
+                    " xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\""
+                    " xmlns:wsa=\"http://www.w3.org/2005/08/addressing\""
+                    " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\""
+                    " xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\""
+                    " xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">"
+                    "<wst:RequestSecurityTokenResponse>"
+                    "<wst:TokenType>urn:passport:legacy</wst:TokenType>"
+                    "<wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo>"
+                    "<wst:Lifetime><wsu:Created>2026-01-01T00:00:00Z</wsu:Created><wsu:Expires>2026-02-01T00:00:00Z</wsu:Expires></wst:Lifetime>"
+                    "<wst:RequestedSecurityToken><EncryptedData Id=\"BinaryDAToken0\" xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+                    "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#tripledes-cbc\"/>"
+                    "<ds:KeyInfo><ds:KeyName>http://Passport.NET/tb</ds:KeyName></ds:KeyInfo>"
+                    "<CipherData><CipherValue>USER_TB_TOKEN</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken>"
+                    "</wst:RequestSecurityTokenResponse></wst:RequestSecurityTokenResponseCollection>")};
+            }
+            if (rstCount == 4) {
+                // Xbox Live ticket (delegationcompact -> must get d= prefix).
+                return {200, makeEncryptedEnvelope(
+                    "<wst:RequestSecurityTokenResponse xmlns:wst=\"http://schemas.xmlsoap.org/ws/2005/02/trust\""
+                    " xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\""
+                    " xmlns:wsa=\"http://www.w3.org/2005/08/addressing\""
+                    " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\""
+                    " xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
+                    "<wst:TokenType>urn:passport:delegationcompact</wst:TokenType>"
+                    "<wsp:AppliesTo><wsa:EndpointReference><wsa:Address>user.auth.xboxlive.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo>"
+                    "<wst:RequestedSecurityToken><wsse:BinarySecurityToken>XBL_TICKET</wsse:BinarySecurityToken></wst:RequestedSecurityToken>"
+                    "</wst:RequestSecurityTokenResponse>")};
+            }
+            // Store device & user tickets (delegationcompact -> must NOT get d= prefix).
+            const bool isDevice = (rstCount == 5);
+            return {200, makeEncryptedEnvelope(
+                "<wst:RequestSecurityTokenResponse xmlns:wst=\"http://schemas.xmlsoap.org/ws/2005/02/trust\""
+                " xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\""
+                " xmlns:wsa=\"http://www.w3.org/2005/08/addressing\""
+                " xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
+                "<wst:TokenType>urn:passport:delegationcompact</wst:TokenType>"
+                "<wsp:AppliesTo><wsa:EndpointReference><wsa:Address>www.microsoft.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo>"
+                "<wst:RequestedSecurityToken><wsse:BinarySecurityToken>" +
+                std::string(isDevice ? "STORE_DEV" : "STORE_USR") +
+                "</wsse:BinarySecurityToken></wst:RequestedSecurityToken></wst:RequestSecurityTokenResponse>")};
+        }
+        if (req.url == "https://user.auth.xboxlive.com/user/authenticate") {
+            const auto body = parseObject(req.body);
+            sawDelegatedXboxTicket = (body["Properties"]["RpsTicket"] == "d=XBL_TICKET");
+            return {200, R"({"Token":"UTOK","DisplayClaims":{"xui":[{"uhs":"U1"}]}})"};
+        }
+        if (req.url == "https://xsts.auth.xboxlive.com/xsts/authorize") {
+            return {200, R"({"Token":"XTOK","DisplayClaims":{"xui":[{"uhs":"U1","gtg":"ReadyGamer"}]}})"};
+        }
+        if (req.url.rfind("https://profile.xboxlive.com/", 0) == 0) {
+            return {200, R"({"profileUsers":[{"id":"2535999999999999"}]})"};
+        }
+        if (req.url == "https://collections.mp.microsoft.com/v7.0/collections/query") {
+            const auto body = parseObject(req.body);
+            for (const auto& [k, v] : req.headers) {
+                if (k == "Authorization" && v == "STORE_DEV" &&
+                    body["beneficiaries"][0]["identityValue"] == "STORE_USR") {
+                    sawRawStoreTickets = true;
+                }
+            }
+            if (collectionsPage++ == 0) {
+                return {200, R"({"items":[
+                  {"productId":"9BUNDLE00001","productKind":"Game","status":"Active","orderId":"ORD1"},
+                  {"productId":"9ADDON000001","productKind":"Durable","status":"Active","orderId":"ORD2"}
+                ],"continuationToken":"page2"})"};
+            }
+            return {200, R"({"items":[
+              {"productId":"9EXACTGAME01","productKind":"Game","status":"Active","orderId":"ORD3"}
+            ]})"};
+        }
+        if (req.url.rfind("https://beige.xboxservices.com/", 0) == 0) {
+            return {200, R"({"entitlements":{"CFQ7TTC0KGQ8":{"status":"Active"}}})"};
+        }
+        if (req.url.rfind("https://catalog.gamepass.com/sigls/v3/", 0) == 0 &&
+            req.url.find("fdd9e2a7") != std::string::npos) {
+            return {200, R"([{"siglId":"fdd9e2a7-0fee-49f6-ad69-4354098401ff"},{"id":"9PASSGAME001"}])"};
+        }
+        if (req.url.rfind("https://catalog.gamepass.com/sigls/v3/", 0) == 0 &&
+            req.url.find("06323672") != std::string::npos) {
+            return {200, R"([{"siglId":"06323672-b8c8-43cc-b0de-32d5a9834749"},{"id":"9PASSGAME001"}])"};
+        }
+        if (req.url.rfind("https://displaycatalog.mp.microsoft.com/v7.0/products", 0) == 0) {
+            if (req.url.find("9CHILDGAME01") != std::string::npos) {
+                return {200, R"({"Products":[{
+                  "ProductId":"9CHILDGAME01","ProductType":"Game",
+                  "LocalizedProperties":[{"ProductTitle":"Bundled Game","Images":[{"ImagePurpose":"Poster","Width":600,"Uri":"//img.test/child.jpg"}]}],
+                  "MarketProperties":[{"OriginalReleaseDate":"2025-01-01T00:00:00Z"}],
+                  "Properties":{"PackageFamilyName":"Studio.Child_abc"},
+                  "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"PackageFormat":"MSIXVC","ContentId":"cid-1","MaxDownloadSizeInBytes":1000,"PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]
+                }]})"};
+            }
+            if (req.url.find("9ADDON000001") != std::string::npos) {
+                return {200, R"({"Products":[{
+                  "ProductId":"9ADDON000001","ProductType":"Durable",
+                  "LocalizedProperties":[{"ProductTitle":"Expansion Pack","Images":[]}],
+                  "MarketProperties":[{"RelatedProducts":[{"RelationshipType":"addOnParent","RelatedProductId":"9EXACTGAME01"}]}],
+                  "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"IsTrial":false,"Packages":[]}}}]
+                }]})"};
+            }
+            return {200, R"({"Products":[
+              {"ProductId":"9BUNDLE00001","ProductType":"Game",
+               "DisplaySkuAvailabilities":[{"Sku":{"SkuType":"full","Properties":{"IsTrial":false,"BundledSkus":[{"BigId":"9CHILDGAME01"}]}}}]},
+              {"ProductId":"9EXACTGAME01","ProductType":"Game",
+               "LocalizedProperties":[{"ProductTitle":"Owned Game","Images":[{"ImagePurpose":"Poster","Width":600,"Uri":"//img.test/owned.jpg"}]}],
+               "MarketProperties":[{}],"Properties":{},
+               "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"PackageFormat":"MSIXVC","MaxDownloadSizeInBytes":500,"PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]},
+              {"ProductId":"9PASSGAME001","ProductType":"Game",
+               "LocalizedProperties":[{"ProductTitle":"Pass Game","Images":[{"ImagePurpose":"BoxArt","Width":600,"Uri":"https://img.test/pass.jpg"}]}],
+               "MarketProperties":[{}],"Properties":{},
+               "DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"PackageFormat":"MSIXVC","MaxDownloadSizeInBytes":300,"PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]}
+            ]})"};
+        }
+        std::cerr << "Unexpected URL: " << req.url << "\n";
+        return {404, {}};
+    };
+
+    ClientConfiguration cfg{"", "", true};
+    AccountManager manager(cfg, store, transport, clock);
+    const std::string profile = "11111111-1111-4111-8111-111111111111";
+
+    const JSON started = manager.begin(profile);
+    check(started["mode"] == "token_broker", "begin mode token_broker");
+    check(started["callbackScheme"] == "", "begin empty callbackScheme");
+    check(started["headers"]["cxh-protocol"] == "TokenBroker", "begin TokenBroker header");
+    const std::string attempt = started["attempt"];
+
+    const JSON da = {
+        {"sDAToken", "<EncryptedData Id=\"BinaryDAToken0\" xmlns=\"http://www.w3.org/2001/04/xmlenc#\"><CipherData><CipherValue>DA1</CipherValue></CipherData></EncryptedData>"},
+        {"sDASessionKey", "sess"},
+        {"sDAStartTime", "2026-01-01T00:00:00Z"},
+        {"sDAExpires", "2026-01-02T00:00:00Z"},
+        {"sSTSInlineFlowToken", "inlineft"},
+        {"sSigninName", "player@example.com"},
+        {"K", "SECRETPUID123"},
+    };
+    const JSON step1 = manager.complete(profile, attempt, da.dump());
+    check(step1["status"] == "continue", "step 1 returns continue");
+    check(step1["url"] == "https://login.live.com/ppsecure/inline2.srf?step=2", "step 1 inlineauthurl");
+
+    const JSON step2 = manager.complete(profile, attempt, da.dump());
+    check(sawDeviceAdd, "deviceaddcredential.srf called");
+    check(sawDelegatedXboxTicket, "Xbox Live ticket prefixed with d=");
+    check(step2["status"] == "connected", "step 2 connected");
+    check(step2["displayName"] == "ReadyGamer", "displayName is gamertag");
+    check(step2["xbox"]["status"] == "available", "xbox available");
+    const std::string step2Text = step2.dump();
+    check(step2Text.find("player@example.com") == std::string::npos, "no email leaked");
+    check(step2Text.find("SECRETPUID123") == std::string::npos, "no PUID leaked");
+    check(step2Text.find("USER_TB_TOKEN") == std::string::npos, "no token leaked");
+
+    const JSON stored = manager.stored(profile);
+    check(stored["stored"] == true && stored["mode"] == "token_broker" && stored["displayName"] == "ReadyGamer", "stored v2");
+    check(stored.dump().find("player@example.com") == std::string::npos, "stored leaks no email");
+
+    const JSON lib = manager.library(profile, "IT", "it-IT");
+    check(sawRawStoreTickets, "Store tickets sent raw without d=");
+    check(lib["gamePass"] == "CFQ7TTC0KGQ8", "active PC Game Pass detected");
+    check(lib["gamePassRecent"].size() == 1 && lib["gamePassRecent"][0] == "9PASSGAME001", "recent Game Pass IDs");
+    check(lib["games"].size() == 3, "3 PC games (bundled + owned + gamepass)");
+    bool foundOwned = false, foundChild = false, foundPass = false;
+    for (const auto& game : lib["games"]) {
+        if (game["storeID"] == "9EXACTGAME01") {
+            foundOwned = true;
+            check(game["id"] == "xbox:9EXACTGAME01" && game["store"] == "xbox", "Ready Game ID");
+            check(game["artworkURL"] == "https://img.test/owned.jpg", "https artworkURL");
+            check(game["metadata"]["acquisition"] == "purchased", "owned acquisition");
+            check(game["metadata"]["addons"].size() == 1 &&
+                  game["metadata"]["addons"][0]["productId"] == "9ADDON000001", "addon attached");
+        } else if (game["storeID"] == "9CHILDGAME01") {
+            foundChild = true;
+            check(game["metadata"]["bundle"] == "9BUNDLE00001", "bundle root recorded");
+        } else if (game["storeID"] == "9PASSGAME001") {
+            foundPass = true;
+            check(game["metadata"]["inGamePass"] == true, "inGamePass flag");
+        }
+    }
+    check(foundOwned && foundChild && foundPass, "all expected games present");
+
+    manager.signOut(profile);
+    check(!store->load(profile).has_value(), "signOut deletes profile record");
+    check(store->load(std::string(kDeviceCredentialKey)).has_value(), "signOut keeps device credential");
+    check(store->load(std::string(kDeviceTokenKey)).has_value(), "signOut keeps device STS token");
+}
+
+}  // namespace
+
+int main() {
+    testCLEPRoundTrip();
+    testSPLicenseAndBCryptRSA();
+    testAESAndXMLDSig();
+    testStoreHelpers();
+    testTokenBrokerEndToEndAndLibrary();
+    std::cout << "LiveTests OK\n";
+    return 0;
+}

@@ -1,13 +1,19 @@
 # ReadyXbox
 
-The Microsoft and Xbox sign-in engine of the Ready launcher: C++20 for macOS 14 and later on Apple
-Silicon, with a C API and a Swift binding. It connects a Microsoft account to a launcher profile, keeps
-the session in the macOS keychain, renews it and removes it. It needs neither Wine nor a helper process.
+The Microsoft and Xbox sign-in and Store library engine of the Ready launcher: C++20 for macOS 14 and
+later on Apple Silicon, with a C API and a Swift binding. It supports both:
 
-It is a fork of [Xodus](https://github.com/xodus-gaming/xodus) limited to authentication, on the branch
-`ready/xbox-auth`. [PROVENANCE.md](PROVENANCE.md) says which parts were ported and from which revision.
-Game packages, licenses and `xgameruntime` stay in Xodus. This project is unofficial and is not
-affiliated with Microsoft or Xbox.
+- **TokenBroker mode** (when `clientID` is empty): single sign-in matching Windows/Xodus/Launchme
+  (device provisioning, CLEP challenge, WS-Trust `RST2.srf`, 2-step `inlineauthurl`), Xbox Live
+  gamertag/XUID, and Microsoft Store / Play Anywhere / Game Pass PC library synchronization projected
+  into Ready `Game` JSON records.
+- **Public Entra OAuth mode** (when `clientID` is non-empty): authorization code flow with PKCE (S256)
+  for personal accounts.
+
+It is a fork of [Xodus](https://github.com/xodus-gaming/xodus) on branch `ready/xbox-auth`, with the
+TokenBroker login, Store tickets, XUID lookup and Store library sync ported from
+[Launchme](https://github.com/uxandai/launchme) (`helpers/xbox`). [PROVENANCE.md](PROVENANCE.md) lists
+every ported file and revision. This project is unofficial and is not affiliated with Microsoft or Xbox.
 
 ## Sign-in
 
@@ -27,9 +33,10 @@ affiliated with Microsoft or Xbox.
 | `region_unavailable`, `adult_verification_required`, `child_account` | Xbox Live asks for something else |
 | `service_unavailable` | Temporary. The next `session_restore` asks again |
 
-A connected account does not give access to the store or partner APIs. Microsoft authorizes those
-separately, and [the product query](https://learn.microsoft.com/en-us/xbox/gdk/docs/store/commerce/service-to-service/microsoft-store-apis/xstore-v9-query-for-products)
-only accepts partner services.
+A connected Entra OAuth account does not give access to the store or partner APIs. Use TokenBroker mode
+(empty `clientID`) for single sign-in and `library` synchronization (`collections.mp.microsoft.com`,
+`beige.xboxservices.com`, `catalog.gamepass.com`, `displaycatalog.mp.microsoft.com`). `sign_out` deletes
+only the profile session and keeps the device registration (`ready-xbox-device` / `ready-xbox-device-sts`).
 
 ## Session
 

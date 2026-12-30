@@ -9,12 +9,33 @@
 
 namespace ready::xbox {
 namespace {
-constexpr std::array<std::string_view, 3> hosts = {
+constexpr std::array<std::string_view, 9> hosts = {
     "https://login.microsoftonline.com/",
+    "https://login.live.com/",
     "https://user.auth.xboxlive.com/",
     "https://xsts.auth.xboxlive.com/",
+    "https://profile.xboxlive.com/",
+    "https://collections.mp.microsoft.com/",
+    "https://beige.xboxservices.com/",
+    "https://catalog.gamepass.com/",
+    "https://displaycatalog.mp.microsoft.com/",
 };
-constexpr std::size_t maxBody = 1024 * 1024;
+constexpr std::size_t maxBody = 8 * 1024 * 1024;
+
+bool equalInsensitive(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(left[i]);
+        const unsigned char b = static_cast<unsigned char>(right[i]);
+        if ((a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) !=
+            (b >= 'A' && b <= 'Z' ? b + ('a' - 'A') : b)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::size_t append(char* data, std::size_t size, std::size_t count, void* context) noexcept {
     auto& body = *static_cast<std::string*>(context);
@@ -65,12 +86,18 @@ HTTPResponse systemHTTPS(const HTTPRequest& request) {
         headers.release();
         headers.reset(next);
     };
-    addHeader("Accept: application/json");
+    bool hasAccept = false;
+    bool hasUserAgent = false;
     for (const auto& [key, value] : request.headers) {
         if (!isVisible(key, 128) || value.find_first_of("\r\n") != value.npos) {
             throw Error("invalid_request", "Invalid sign-in request");
         }
+        if (equalInsensitive(key, "accept")) hasAccept = true;
+        if (equalInsensitive(key, "user-agent")) hasUserAgent = true;
         addHeader(key + ": " + value);
+    }
+    if (!hasAccept) {
+        addHeader("Accept: application/json");
     }
 
     HTTPResponse response;
@@ -81,7 +108,9 @@ HTTPResponse systemHTTPS(const HTTPRequest& request) {
     };
     set(CURLOPT_URL, request.url.c_str());
     set(CURLOPT_HTTPHEADER, headers.get());
-    set(CURLOPT_USERAGENT, "Ready/1 (ReadyXbox)");
+    if (!hasUserAgent) {
+        set(CURLOPT_USERAGENT, "Ready/1 (ReadyXbox)");
+    }
     set(CURLOPT_PROTOCOLS_STR, "https");
     set(CURLOPT_FOLLOWLOCATION, 0L);
     set(CURLOPT_PROXY, "");

@@ -11,9 +11,16 @@ struct XboxAccess {
     /// child_account or service_unavailable. Empty when available.
     std::string reason;
     std::string gamertag;
+    std::string xuid;
 };
 
 /// Only cancellation throws.
 XboxAccess requestXboxAccess(const std::string& accessToken, const Transport& transport,
                              const Cancelled& cancelled = {});
+
+/// Authenticates with Xbox Live using an RPS ticket already prefixed as needed (`d=` for delegated
+/// tickets, raw for plain compact tickets) and fetches XUID + gamertag from profile.xboxlive.com.
+/// Only cancellation throws.
+XboxAccess requestXboxAccessFromTicket(const std::string& rpsTicket, const Transport& transport,
+                                       const Cancelled& cancelled = {});
 }

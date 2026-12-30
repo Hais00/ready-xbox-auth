@@ -4,11 +4,14 @@
 // Copyright (C) the Xodus contributors. Modified in 2026 for Ready: the RPS ticket is the access token
 // issued to the launcher's own client ID, and a refusal is reported instead of ending the process.
 #include <ready/xbox/XboxLive.hpp>
+#include <ready/xbox/StoreLibrary.hpp>
 
 namespace ready::xbox {
 namespace {
 constexpr std::string_view userURL = "https://user.auth.xboxlive.com/user/authenticate";
 constexpr std::string_view serviceURL = "https://xsts.auth.xboxlive.com/xsts/authorize";
+constexpr std::string_view profileURL =
+    "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag";
 
 HTTPResponse post(std::string_view url, const JSON& body, const Transport& transport, const Cancelled& cancelled) {
     HTTPRequest request{"POST", std::string(url),
@@ -43,9 +46,30 @@ std::string refusal(const HTTPResponse& response) {
     }
     return "not_authorized";
 }
+
+std::string extractGamertagFromProfile(const JSON& profile) {
+    const auto users = profile.find("profileUsers");
+    if (users == profile.end() || !users->is_array() || users->size() != 1) {
+        return {};
+    }
+    const auto settings = users->front().find("settings");
+    if (settings == users->front().end() || !settings->is_array()) {
+        return {};
+    }
+    for (const auto& setting : *settings) {
+        if (stringField(setting, "id") == "Gamertag") {
+            auto value = stringField(setting, "value");
+            if (!value.empty() && value.size() <= 64) {
+                return value;
+            }
+        }
+    }
+    return {};
+}
 }
 
-XboxAccess requestXboxAccess(const std::string& accessToken, const Transport& transport, const Cancelled& cancelled) {
+XboxAccess requestXboxAccessFromTicket(const std::string& rpsTicket, const Transport& transport,
+                                       const Cancelled& cancelled) {
     try {
         auto user = post(userURL, {
             {"RelyingParty", "http://auth.xboxlive.com"},
@@ -53,11 +77,11 @@ XboxAccess requestXboxAccess(const std::string& accessToken, const Transport& tr
             {"Properties", {
                 {"AuthMethod", "RPS"},
                 {"SiteName", "user.auth.xboxlive.com"},
-                {"RpsTicket", "d=" + accessToken},
+                {"RpsTicket", rpsTicket},
             }},
         }, transport, cancelled);
         if (user.status != 200) {
-            return {false, refusal(user), {}};
+            return {false, refusal(user), {}, {}};
         }
         const auto userDocument = parseObject(user.body);
         wipe(user.body);
@@ -70,24 +94,55 @@ XboxAccess requestXboxAccess(const std::string& accessToken, const Transport& tr
             }},
         }, transport, cancelled);
         if (service.status != 200) {
-            return {false, refusal(service), {}};
+            return {false, refusal(service), {}, {}};
         }
         const auto document = parseObject(service.body);
         wipe(service.body);
         const auto claim = userClaim(document);
         auto gamertag = stringField(claim, "gtg");
-        if (stringField(document, "Token").empty() || gamertag.empty() || gamertag.size() > 64 ||
-            stringField(claim, "uhs") != stringField(userClaim(userDocument), "uhs")) {
-            return {false, "service_unavailable", {}};
+        const auto uhs = stringField(claim, "uhs");
+        auto token = stringField(document, "Token");
+        auto xuid = stringField(claim, "xid");
+        if (token.empty() || uhs.empty() || uhs != stringField(userClaim(userDocument), "uhs")) {
+            wipe(token);
+            return {false, "service_unavailable", {}, {}};
         }
-        return {true, {}, std::move(gamertag)};
+        // Best-effort profile lookup for canonical XUID (Launchme xboxlive.rs) and gamertag fallback.
+        if (xuid.empty() || gamertag.empty()) {
+            HTTPRequest profileRequest{"GET", std::string(profileURL),
+                                       {{"Authorization", "XBL3.0 x=" + uhs + ";" + token},
+                                        {"x-xbl-contract-version", "2"},
+                                        {"Accept-Language", "en-US"}},
+                                       {}, cancelled};
+            auto profileResp = transport(profileRequest);
+            wipe(profileRequest.headers.front().second);
+            if (profileResp.status == 200) {
+                const auto profile = JSON::parse(profileResp.body, nullptr, false);
+                if (xuid.empty()) {
+                    xuid = parseXboxXUID(profile);
+                }
+                if (gamertag.empty()) {
+                    gamertag = extractGamertagFromProfile(profile);
+                }
+            }
+            wipe(profileResp.body);
+        }
+        wipe(token);
+        if (gamertag.empty() || gamertag.size() > 64) {
+            return {false, "service_unavailable", {}, {}};
+        }
+        return {true, {}, std::move(gamertag), std::move(xuid)};
     } catch (const Error& error) {
         if (error.code == "cancelled") {
             throw;
         }
-        return {false, "service_unavailable", {}};
+        return {false, "service_unavailable", {}, {}};
     } catch (const JSON::exception&) {
-        return {false, "service_unavailable", {}};
+        return {false, "service_unavailable", {}, {}};
     }
+}
+
+XboxAccess requestXboxAccess(const std::string& accessToken, const Transport& transport, const Cancelled& cancelled) {
+    return requestXboxAccessFromTicket("d=" + accessToken, transport, cancelled);
 }
 }
