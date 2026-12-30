@@ -37,6 +37,8 @@ READY_XBOX_API void ready_xbox_client_destroy(ready_xbox_client* client);
 
 // A nonzero result ends the request where that is safe. Called on the thread of the request.
 typedef int (*ready_xbox_cancel_callback)(void* context);
+// Optional UTF-8 JSON progress event, borrowed for the duration of the call.
+typedef void (*ready_xbox_progress_callback)(void* context, const uint8_t* event, size_t event_size);
 
 // Blocking. options is a UTF-8 JSON object with "profile", the identifier of a launcher profile, and:
 //   sign_in_begin                                -> attempt, url, callbackScheme, expiresIn
@@ -48,6 +50,10 @@ typedef int (*ready_xbox_cancel_callback)(void* context);
 //   session_stored                               -> stored, accountID, displayName. Never uses the network
 //   library            market, language (opt.)   -> version, syncedAt, market, subscriptions, gamePass,
 //                                                   gamePassRecent, games (Ready Game JSON objects)
+//   install_plan       productId, market (opt.)  -> verified, status, contentId, packageVersion, bytesTotal, downloadTotal
+//   package_install    productId, installDir,    -> streams & XTS-decrypts MSIXVC; emits progress events
+//                      market (opt.)
+//   check_updates      installs                  -> updates [{productId, installed, available, update}]
 //   minecraft_status   renew (optional)          -> available, ownsJava, hasProfile, uuid, username, reason, expiresIn
 //   minecraft_launch_credentials                 -> accessToken, uuid, username, xuid, expiresIn
 //                                                   (strictly for spawning the local Minecraft Java JVM; do not log)
@@ -61,6 +67,10 @@ typedef int (*ready_xbox_cancel_callback)(void* context);
 READY_XBOX_API int ready_xbox_execute(ready_xbox_client* client, const char* operation,
     const uint8_t* options, size_t options_size, ready_xbox_cancel_callback cancelled, void* context,
     uint8_t** output, size_t* output_size);
+
+READY_XBOX_API int ready_xbox_execute_progress(ready_xbox_client* client, const char* operation,
+    const uint8_t* options, size_t options_size, ready_xbox_cancel_callback cancelled,
+    ready_xbox_progress_callback progress, void* context, uint8_t** output, size_t* output_size);
 
 READY_XBOX_API void ready_xbox_free(uint8_t* output, size_t output_size);
 

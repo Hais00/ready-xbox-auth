@@ -45,6 +45,14 @@ using Transport = std::function<HTTPResponse(const HTTPRequest&)>;
 
 /// HTTPS to the Microsoft and Xbox Live sign-in hosts only. No redirects, no proxy.
 HTTPResponse systemHTTPS(const HTTPRequest& request);
+/// Streams an HTTPS byte range (`bytes=start-end`) from an arbitrary verified HTTPS CDN URL (no
+/// userinfo, no non-HTTPS redirects). Invokes `sink` with each chunk; throws `cancelled` on abort.
+using StreamSink = std::function<bool(const char* data, std::size_t size)>;
+using RangeDownloader = std::function<int(const std::string& url, std::uint64_t start,
+                                          std::uint64_t endInclusive, const StreamSink& sink,
+                                          const Cancelled& cancelled)>;
+int systemHTTPSRange(const std::string& url, std::uint64_t start, std::uint64_t endInclusive,
+                     const StreamSink& sink, const Cancelled& cancelled = {});
 std::int64_t systemClock();
 
 /// Throws `invalid_response` unless the text is a JSON object.

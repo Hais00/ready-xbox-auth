@@ -7,6 +7,7 @@
 #include "MinecraftAuth.hpp"
 #include "OAuth.hpp"
 #include "XboxLive.hpp"
+#include "XboxStoreInstall.hpp"
 
 #include <memory>
 #include <mutex>
@@ -20,7 +21,8 @@ namespace ready::xbox {
 class AccountManager {
 public:
     AccountManager(ClientConfiguration client, std::shared_ptr<CredentialStore> store,
-                   Transport transport = systemHTTPS, Clock clock = systemClock);
+                   Transport transport = systemHTTPS, Clock clock = systemClock,
+                   RangeDownloader rangeDownloader = systemHTTPSRange);
     ~AccountManager();
     AccountManager(const AccountManager&) = delete;
     AccountManager& operator=(const AccountManager&) = delete;
@@ -48,6 +50,15 @@ public:
     JSON minecraftStatus(const std::string& profile, bool renew = false, const Cancelled& cancelled = {});
     /// Returns short-lived Minecraft Java launch credentials strictly for spawning the local game JVM.
     JSON minecraftLaunchCredentials(const std::string& profile, const Cancelled& cancelled = {});
+    /// Builds a verified Microsoft Store MSIXVC install plan for ReadyDownloads.
+    JSON installPlan(const std::string& profile, const std::string& productID,
+                     const std::string& market = "US", const Cancelled& cancelled = {});
+    /// Streams, XTS-decrypts, and installs/delta-updates a Microsoft Store MSIXVC package.
+    JSON installPackage(const std::string& profile, const std::string& productID,
+                        const std::string& installDir, const std::string& market = "US",
+                        const Cancelled& cancelled = {}, const InstallProgress& progress = {});
+    /// Checks GetBasePackage for newer versions across installed markers.
+    JSON checkUpdates(const std::string& profile, const JSON& installs, const Cancelled& cancelled = {});
     /// {stored, accountID, displayName} without the network. Also true for a session of another client ID,
     /// which this one cannot use but can remove.
     JSON stored(const std::string& profile);
@@ -74,6 +85,7 @@ private:
     std::shared_ptr<CredentialStore> store_;
     Transport transport_;
     Clock clock_;
+    RangeDownloader rangeDownloader_;
     IdentityVerifier identities_;
     /// Guards the profiles and every use of the store. Never held during a request.
     std::mutex mutex_;

@@ -3,6 +3,7 @@
 #include <ready/xbox/LiveAuth.hpp>
 #include <ready/xbox/MinecraftAuth.hpp>
 #include <ready/xbox/StoreLibrary.hpp>
+#include <ready/xbox/XboxStoreInstall.hpp>
 
 #include <CommonCrypto/CommonCryptor.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -13,6 +14,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -666,6 +669,310 @@ void testMinecraftServicesAuth() {
     check(!refused.available && refused.reason == "minecraft_auth_refused", "XSTS refusal reported");
 }
 
+void writeLE16(std::uint8_t* p, std::uint16_t v) {
+    p[0] = static_cast<std::uint8_t>(v & 0xffu);
+    p[1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+}
+
+void writeLE64(std::uint8_t* p, std::uint64_t v) {
+    writeLE32(p, static_cast<std::uint32_t>(v & 0xffffffffu));
+    writeLE32(p + 4, static_cast<std::uint32_t>(v >> 32));
+}
+
+void writeBE64(std::uint8_t* p, std::uint64_t v) {
+    for (int i = 7; i >= 0; --i) {
+        p[i] = static_cast<std::uint8_t>(v & 0xffu);
+        v >>= 8;
+    }
+}
+
+std::uint64_t readBE64(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+std::array<std::uint8_t, 40> wrapKeyRFC3394(const std::array<std::uint8_t, 32>& key,
+                                            const std::array<std::uint8_t, 16>& kek) {
+    std::uint64_t a = 0xA6A6A6A6A6A6A6A6ULL;
+    std::array<std::uint64_t, 4> r{};
+    for (std::size_t i = 0; i < 4; ++i) r[i] = readBE64(key.data() + i * 8);
+    CCCryptorRef enc = nullptr;
+    check(CCCryptorCreate(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+                          kek.data(), kek.size(), nullptr, &enc) == kCCSuccess, "key wrap init");
+    std::uint8_t in[16]{}, out[16]{};
+    for (int j = 0; j < 6; ++j) {
+        for (int i = 1; i <= 4; ++i) {
+            writeBE64(in, a);
+            writeBE64(in + 8, r[static_cast<std::size_t>(i - 1)]);
+            std::size_t moved = 0;
+            check(CCCryptorUpdate(enc, in, 16, out, 16, &moved) == kCCSuccess && moved == 16, "key wrap block");
+            const std::uint64_t t = static_cast<std::uint64_t>(4 * j + i);
+            a = readBE64(out) ^ t;
+            r[static_cast<std::size_t>(i - 1)] = readBE64(out + 8);
+        }
+    }
+    CCCryptorRelease(enc);
+    std::array<std::uint8_t, 40> wrapped{};
+    writeBE64(wrapped.data(), a);
+    for (std::size_t i = 0; i < 4; ++i) writeBE64(wrapped.data() + 8 + i * 8, r[i]);
+    return wrapped;
+}
+
+std::string makeDeviceSPLicenseWithEDK(std::array<std::uint8_t, 16>& deviceKeyOut) {
+    std::uint32_t ks[58]{};
+    for (std::uint32_t i = 0; i < 58; ++i) ks[i] = 0x11223344u ^ (i * 0x9e37u);
+    deviceKeyOut = splKeyFromSchedule(ks);
+    const auto encDK = aes128CBCEncryptZeroIV(ks, deviceKeyOut.data(), deviceKeyOut.size());
+
+    std::vector<std::uint8_t> edk(4096, 0);
+    writeLE16(edk.data(), 4096);
+    writeLE32(edk.data() + 2, 4u);
+    for (std::size_t i = 0; i < 58; ++i) writeLE32(edk.data() + 6 + i * 4, ks[i]);
+    std::memcpy(edk.data() + 518, encDK.data(), encDK.size());
+
+    std::vector<std::uint8_t> sp(8, 0);
+    std::uint8_t tlv[8]{};
+    writeLE32(tlv, 0x01u);  // EncryptedDeviceKey
+    writeLE32(tlv + 4, 4096u);
+    sp.insert(sp.end(), tlv, tlv + 8);
+    sp.insert(sp.end(), edk.begin(), edk.end());
+    return base64(std::string_view(reinterpret_cast<const char*>(sp.data()), sp.size()));
+}
+
+std::string makeGameSPLicenseWithKey(const std::array<std::uint8_t, 32>& fullKey,
+                                     const std::array<std::uint8_t, 16>& deviceKey) {
+    const auto wrapped = wrapKeyRFC3394(fullKey, deviceKey);
+    std::vector<std::uint8_t> payload(4 + 16 + 40, 0);
+    writeLE16(payload.data(), 16);
+    writeLE16(payload.data() + 2, 40);
+    std::memcpy(payload.data() + 20, wrapped.data(), wrapped.size());
+
+    std::vector<std::uint8_t> sp(8, 0);
+    std::uint8_t tlv[8]{};
+    writeLE32(tlv, 0xcau);  // PackedContentKeys
+    writeLE32(tlv + 4, static_cast<std::uint32_t>(payload.size()));
+    sp.insert(sp.end(), tlv, tlv + 8);
+    sp.insert(sp.end(), payload.begin(), payload.end());
+    return base64(std::string_view(reinterpret_cast<const char*>(sp.data()), sp.size()));
+}
+
+void writeUTF16LE(std::uint8_t* dst, const std::string& ascii) {
+    for (std::size_t i = 0; i < ascii.size(); ++i) {
+        writeLE16(dst + i * 2, static_cast<std::uint16_t>(static_cast<unsigned char>(ascii[i])));
+    }
+}
+
+std::vector<std::uint8_t> buildSyntheticMSIXVC(const std::array<std::uint8_t, 32>& fullKey,
+                                               const std::string& dataContent,
+                                               std::uint8_t hashByte) {
+    constexpr std::size_t kPage = 0x1000;
+    // Layout:
+    //   pages 0..2  header (3 pages)
+    //   page  3     hash tree (1 page)
+    //   pages 4..5  user data (2 pages: page 4 = header + pkgFiles + entry, page 5 = SegmentMetadata.bin)
+    //   page  6     xvc info (1 page: 3496B XvcInfo + 128B XvcRegionHeader)
+    //   pages 7..8  encrypted data (2 pages: page 7 = Game\data.bin, page 8 = Game\MyGame.exe keepEncrypted)
+    // Hashed pages = user_data(2) + xvc_info(1) + drive(2) = 5 pages -> 1 hash tree page.
+    std::vector<std::uint8_t> img(9 * kPage, 0);
+    std::memcpy(img.data() + 0x200, "msft-xvd", 8);
+    writeLE32(img.data() + 0x208, 0u);          // flags (encrypted, integrity enabled, not resilient)
+    writeLE64(img.data() + 0x218, 2 * kPage);   // drive_size
+    for (std::size_t i = 0; i < 16; ++i) img[0x220 + i] = static_cast<std::uint8_t>(i + 1);  // vduid
+    writeLE32(img.data() + 0x280, 0u);          // Fixed
+    writeLE32(img.data() + 0x28c, 2 * kPage);   // user_data_length
+    writeLE32(img.data() + 0x290, kPage);       // xvc_data_length
+
+    // Hash tree at page 3: entry for page 7 is rel page 3 (2 user + 1 xvc + 0 drive), entry for page 8 is rel page 4.
+    std::uint8_t* ht = img.data() + 3 * kPage;
+    std::memset(ht + 3 * 24, hashByte, 20);
+    writeLE32(ht + 3 * 24 + 20, 100u);  // data unit for page 7
+    std::memset(ht + 4 * 24, 0xbb, 20);
+    writeLE32(ht + 4 * 24 + 20, 101u);  // data unit for page 8
+
+    // UserData at page 4
+    std::uint8_t* ud = img.data() + 4 * kPage;
+    writeLE32(ud, 16u);  // ud header length
+    writeLE32(ud + 8, 0u);  // t == 0
+    // PackageFilesHeader at ud + 16 (528B)
+    writeLE32(ud + 16 + 524, 1u);  // file_count = 1
+    // FileEntry at ud + 16 + 528 (528B)
+    writeUTF16LE(ud + 16 + 528, "SegmentMetadata.bin");
+    writeLE32(ud + 16 + 528 + 520, 512u);       // size
+    writeLE32(ud + 16 + 528 + 524, kPage - 16); // offset relative to ud+16 -> lands at page 5!
+
+    // SegmentMetadata.bin at page 5
+    std::uint8_t* sm = img.data() + 5 * kPage;
+    std::memcpy(sm, " PFX", 4);
+    writeLE32(sm + 12, 100u);  // header_length
+    writeLE32(sm + 16, 2u);    // segment_count
+    const std::string p0 = "Game\\data.bin";
+    const std::string p1 = "Game\\MyGame.exe";
+    // Segment 0: data.bin (decrypted on disk)
+    writeLE16(sm + 100, 0u);
+    writeLE16(sm + 102, static_cast<std::uint16_t>(p0.size()));
+    writeLE32(sm + 104, 0u);
+    writeLE64(sm + 108, dataContent.size());
+    // Segment 1: MyGame.exe (KEEP_ENCRYPTED_ON_DISK = 1)
+    writeLE16(sm + 116, 1u);
+    writeLE16(sm + 118, static_cast<std::uint16_t>(p1.size()));
+    writeLE32(sm + 120, static_cast<std::uint32_t>(p0.size() * 2));
+    writeLE64(sm + 124, 512u);
+    writeUTF16LE(sm + 132, p0);
+    writeUTF16LE(sm + 132 + p0.size() * 2, p1);
+
+    // XvcInfo at page 6
+    std::uint8_t* xvc = img.data() + 6 * kPage;
+    writeLE32(xvc + 0xD10, 1u);  // version
+    writeLE32(xvc + 0xD14, 1u);  // region_count
+    // RegionHeader 0 at xvc + 3496
+    std::uint8_t* reg = xvc + 3496;
+    const std::uint32_t regionID = 0x40000010u;
+    writeLE32(reg, regionID);
+    writeLE16(reg + 4, 0u);  // key_id = 0
+    writeLE32(reg + 0x0C, 0u);  // first_segment_index
+    writeLE64(reg + 0x50, 7 * kPage);  // offset
+    writeLE64(reg + 0x58, 2 * kPage);  // length
+
+    // Encrypt page 7 with XTS-AES-128 using dataUnit 100
+    std::array<std::uint8_t, 16> tweakKey{}, dataKey{}, vduid{};
+    std::memcpy(tweakKey.data(), fullKey.data(), 16);
+    std::memcpy(dataKey.data(), fullKey.data() + 16, 16);
+    std::memcpy(vduid.data(), img.data() + 0x220, 16);
+    std::array<std::uint8_t, kPage> p7{};
+    std::memcpy(p7.data(), dataContent.data(), dataContent.size());
+    xtsCryptPage128(p7, regionID, vduid, 100u, tweakKey, dataKey, true);
+    std::memcpy(img.data() + 7 * kPage, p7.data(), kPage);
+
+    // Page 8: keepEncrypted raw bytes
+    std::memset(img.data() + 8 * kPage, 0xEE, kPage);
+    return img;
+}
+
+void testXboxStoreInstallEndToEnd() {
+    check(isNewerPackageVersion("1.0.2.0", "1.0.10.0") == true, "quad newer");
+    check(isNewerPackageVersion("281483566841860", "1.2.3.5") == true, "packed newer");
+    check(!isNewerPackageVersion("bad", "1.0.0.0").has_value(), "invalid version");
+    check(normalizePackageRelativePath("Game\\sub\\file.bin") == "Game/sub/file.bin", "normalize path");
+    bool rejectedTraversal = false;
+    try { (void)normalizePackageRelativePath("..\\secret"); } catch (const Error&) { rejectedTraversal = true; }
+    check(rejectedTraversal, "reject path traversal");
+
+    std::array<std::uint8_t, 16> deviceKey{};
+    const std::string devSP = makeDeviceSPLicenseWithEDK(deviceKey);
+    std::array<std::uint8_t, 32> fullKey{};
+    for (std::size_t i = 0; i < 32; ++i) fullKey[i] = static_cast<std::uint8_t>(0x10 + i);
+    const std::string gameSP = makeGameSPLicenseWithKey(fullKey, deviceKey);
+    const std::string gameLicXML = "<License><SPLicenseBlock>" + gameSP + "</SPLicenseBlock></License>";
+    const std::string gameLicB64 = base64(gameLicXML);
+
+    // Direct XTS page round-trip check.
+    std::array<std::uint8_t, 4096> page{};
+    std::memcpy(page.data(), "HELLO-XTS-WORLD", 15);
+    std::array<std::uint8_t, 16> tk{}, dk{}, id{};
+    std::memcpy(tk.data(), fullKey.data(), 16);
+    std::memcpy(dk.data(), fullKey.data() + 16, 16);
+    id.fill(0x42);
+    xtsCryptPage128(page, 1u, id, 7u, tk, dk, true);
+    check(std::memcmp(page.data(), "HELLO-XTS-WORLD", 15) != 0, "XTS encrypts page");
+    xtsCryptPage128(page, 1u, id, 7u, tk, dk, false);
+    check(std::memcmp(page.data(), "HELLO-XTS-WORLD", 15) == 0, "XTS decrypts page");
+
+    std::string dataPayload = "DECRYPTED-GAME-CONTENT-123456";
+    std::vector<std::uint8_t> image = buildSyntheticMSIXVC(fullKey, dataPayload, 0xaa);
+    std::string remoteVersion = "1.0.0.0";
+    int rangeDownloads = 0;
+
+    Transport transport = [&](const HTTPRequest& req) -> HTTPResponse {
+        if (req.url.rfind("https://displaycatalog.mp.microsoft.com/", 0) == 0) {
+            return {200, R"({"Products":[{"ProductId":"9GAME0000001","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"ContentId":"cid-game-1","PlatformDependencies":[{"PlatformName":"Windows.Desktop"}]}]}}}]}]})"};
+        }
+        if (req.url == "https://user.auth.xboxlive.com/user/authenticate") {
+            return {200, R"({"Token":"UTOK","DisplayClaims":{"xui":[{"uhs":"U1"}]}})"};
+        }
+        if (req.url == "https://xsts.auth.xboxlive.com/xsts/authorize") {
+            return {200, R"({"Token":"UPDTOK","DisplayClaims":{"xui":[{"uhs":"U1"}]}})"};
+        }
+        if (req.url.rfind("https://packagespc.xboxlive.com/GetBasePackage/", 0) == 0) {
+            return {200, JSON{
+                {"PackageFound", true},
+                {"ContentId", "cid-game-1"},
+                {"VersionId", "ver-1"},
+                {"Version", remoteVersion},
+                {"PackageFiles", JSON::array({
+                    {
+                        {"FileName", "game.msixvc"},
+                        {"FileSize", static_cast<std::int64_t>(image.size())},
+                        {"FileHash", ""},
+                        {"CdnRootPaths", JSON::array({"https://cdn.example.invalid/"})},
+                        {"RelativeUrl", "game.msixvc"},
+                    }
+                })},
+            }.dump()};
+        }
+        if (req.url == "https://licensing.mp.microsoft.com/v7.0/licenses/content") {
+            return {200, JSON{{"license", {{"keys", JSON::array({{{"value", gameLicB64}}})}}}}.dump()};
+        }
+        return {404, {}};
+    };
+
+    RangeDownloader downloader = [&](const std::string&, std::uint64_t start, std::uint64_t endInc,
+                                     const StreamSink& sink, const Cancelled&) -> int {
+        ++rangeDownloads;
+        if (start >= image.size()) return 416;
+        const std::uint64_t actualEnd = std::min<std::uint64_t>(endInc, image.size() - 1);
+        const std::size_t len = static_cast<std::size_t>(actualEnd - start + 1);
+        if (!sink(reinterpret_cast<const char*>(image.data() + start), len)) return 500;
+        return 206;
+    };
+
+    const auto tempDir = std::filesystem::temp_directory_path() / ("ready-msixvc-test-" + randomAlphanumeric(8));
+    std::filesystem::remove_all(tempDir);
+    std::filesystem::create_directories(tempDir);
+
+    const JSON plan = buildStoreInstallPlan("9GAME0000001", "d=TICKET", "IT", transport);
+    check(plan["verified"] == true && plan["status"] == "available" && plan["bytesTotal"] == image.size(),
+          "buildStoreInstallPlan");
+
+    StoreTickets tickets{"DEV", "USR", "PUID"};
+    auto clock = []() -> std::int64_t { return 1767225600; };
+    const JSON first = installStorePackage("9GAME0000001", tempDir.string(), "d=TICKET", tickets,
+                                           devSP, "IT", transport, downloader, clock);
+    check(first["packageVersion"] == "1.0.0.0", "first install version");
+    check(first["installedVariant"]["installed"] == true, "installedVariant marked installed");
+    check(std::filesystem::exists(tempDir / "Game" / "data.bin"), "decrypted file exists");
+    check(std::filesystem::file_size(tempDir / "Game" / "MyGame.exe") == 4096, "keepEncrypted stays page-aligned");
+    std::ifstream in(tempDir / "Game" / "data.bin", std::ios::binary);
+    std::string extracted((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(extracted == dataPayload, "XTS-decrypted payload matches original");
+
+    // Delta update: unchanged package downloads only metadata prefix, zero file ranges.
+    const int beforeSecond = rangeDownloads;
+    const JSON unchanged = installStorePackage("9GAME0000001", tempDir.string(), "d=TICKET", tickets,
+                                               devSP, "IT", transport, downloader, clock);
+    check(unchanged["bytesTotal"] == 0, "delta update skips unchanged files");
+    check(rangeDownloads - beforeSecond == 1, "only metadata prefix read on unchanged update");
+
+    // Now bump remote version + change hash byte for data.bin only -> downloads only 1 changed file.
+    remoteVersion = "1.0.1.0";
+    dataPayload = "UPDATED-GAME-CONTENT-999999";
+    image = buildSyntheticMSIXVC(fullKey, dataPayload, 0xcc);
+    const JSON updates = checkStoreUpdates("d=TICKET",
+        JSON::array({{{"productId", "9GAME0000001"}, {"contentId", "cid-game-1"}, {"packageVersion", "1.0.0.0"}}}),
+        transport);
+    check(updates["updates"].size() == 1 && updates["updates"][0]["update"] == true, "update detected");
+
+    const JSON delta = installStorePackage("9GAME0000001", tempDir.string(), "d=TICKET", tickets,
+                                           devSP, "IT", transport, downloader, clock);
+    check(delta["packageVersion"] == "1.0.1.0" && delta["bytesTotal"] == dataPayload.size(),
+          "delta downloads only changed file");
+    std::ifstream in2(tempDir / "Game" / "data.bin", std::ios::binary);
+    std::string extracted2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+    check(extracted2 == dataPayload, "updated payload matches");
+
+    std::filesystem::remove_all(tempDir);
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +982,7 @@ int main() {
     testStoreHelpers();
     testTokenBrokerEndToEndAndLibrary();
     testMinecraftServicesAuth();
+    testXboxStoreInstallEndToEnd();
     std::cout << "LiveTests OK\n";
     return 0;
 }

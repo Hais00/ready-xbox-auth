@@ -103,10 +103,15 @@ public struct ReadyXboxMinecraftCredentials: Equatable, Sendable {
 /// Requests block: use a background thread. Tokens stay in the framework and in the keychain.
 public final class ReadyXboxClient: @unchecked Sendable {
   public typealias Cancelled = @Sendable () -> Bool
+  public typealias Progress = @Sendable ([String: Any]) -> Void
 
-  private final class Cancellation {
+  private final class CallContext {
     let requested: Cancelled
-    init(_ requested: @escaping Cancelled) { self.requested = requested }
+    let progress: Progress?
+    init(_ requested: @escaping Cancelled, progress: Progress? = nil) {
+      self.requested = requested
+      self.progress = progress
+    }
   }
 
   private let client: OpaquePointer
@@ -163,6 +168,24 @@ public final class ReadyXboxClient: @unchecked Sendable {
   public func library(profile: UUID, market: String = "US", language: String = "en-US",
                       cancelled: Cancelled? = nil) throws -> [String: Any] {
     try request("library", profile: profile, options: ["market": market, "language": language], cancelled: cancelled)
+  }
+
+  public func installPlan(profile: UUID, productID: String, market: String = "US",
+                          cancelled: Cancelled? = nil) throws -> [String: Any] {
+    try request("install_plan", profile: profile,
+                options: ["productId": productID, "market": market], cancelled: cancelled)
+  }
+
+  public func installPackage(profile: UUID, productID: String, installDir: String, market: String = "US",
+                             cancelled: Cancelled? = nil, progress: Progress? = nil) throws -> [String: Any] {
+    try request("package_install", profile: profile,
+                options: ["productId": productID, "installDir": installDir, "market": market],
+                cancelled: cancelled, progress: progress)
+  }
+
+  public func checkUpdates(profile: UUID, installs: [[String: String]],
+                           cancelled: Cancelled? = nil) throws -> [String: Any] {
+    try request("check_updates", profile: profile, options: ["installs": installs], cancelled: cancelled)
   }
 
   public func minecraftStatus(profile: UUID, renew: Bool = false,
@@ -225,18 +248,24 @@ public final class ReadyXboxClient: @unchecked Sendable {
   }
 
   private func request(_ operation: String, profile: UUID, options: [String: Any] = [:],
-                       cancelled: Cancelled? = nil) throws -> [String: Any] {
+                       cancelled: Cancelled? = nil, progress: Progress? = nil) throws -> [String: Any] {
     let input = try JSONSerialization.data(
       withJSONObject: options.merging(["profile": profile.uuidString.lowercased()]) { _, profile in profile })
-    let cancellation = Unmanaged.passRetained(Cancellation(cancelled ?? { false }))
-    defer { cancellation.release() }
+    let ctx = Unmanaged.passRetained(CallContext(cancelled ?? { false }, progress: progress))
+    defer { ctx.release() }
     var output: UnsafeMutablePointer<UInt8>?
     var size = 0
     let status = input.withUnsafeBytes { bytes in
-      ready_xbox_execute(client, operation, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, { context in
+      ready_xbox_execute_progress(client, operation, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, { context in
         guard let context else { return 1 }
-        return Unmanaged<Cancellation>.fromOpaque(context).takeUnretainedValue().requested() ? 1 : 0
-      }, cancellation.toOpaque(), &output, &size)
+        return Unmanaged<CallContext>.fromOpaque(context).takeUnretainedValue().requested() ? 1 : 0
+      }, { context, event, eventSize in
+        guard let context, let event, eventSize > 0,
+              let callback = Unmanaged<CallContext>.fromOpaque(context).takeUnretainedValue().progress,
+              let value = try? JSONSerialization.jsonObject(with: Data(bytes: event, count: eventSize)) as? [String: Any]
+        else { return }
+        callback(value)
+      }, ctx.toOpaque(), &output, &size)
     }
     guard status == 0, let output else {
       throw ReadyXboxError(code: "internal_error", message: "ReadyXbox did not provide a response")

@@ -48,12 +48,17 @@ std::vector<ProvisionComponent> probeProvisionComponents();
 // --- SPLicense (Xodus crates/xodus/src/licensing/splicense.rs, MIT LukeFZ/CikExtractor) ---
 struct SPLicenseData {
     std::optional<std::array<std::uint8_t, 4096>> clepSignState{};
+    std::optional<std::array<std::uint8_t, 4096>> encryptedDeviceKey{};
+    std::vector<std::array<std::uint8_t, 40>> packedContentKeys{};
     std::string deviceID{};
 };
 
 SPLicenseData parseSPLicenseBase64(std::string_view base64Data);
 std::array<std::uint8_t, 544> decryptClepSignStateRSA(const std::array<std::uint8_t, 4096>& rawState);
 std::array<std::uint8_t, 32> decryptClepHmacSecret(const std::string& rawBinarySecret);
+std::array<std::uint8_t, 16> deriveDeviceKey(const std::array<std::uint8_t, 4096>& rawEncryptedDeviceKey);
+std::array<std::uint8_t, 32> unwrapContentKeyAES128(const std::array<std::uint8_t, 40>& packedKey,
+                                                    const std::array<std::uint8_t, 16>& deviceKey);
 
 // --- BCrypt RSA blob -> PKCS#1 RSAPrivateKey DER (Xodus crates/xodus/src/bcrypt.rs) ---
 std::string bcryptRSAPrivateToPKCS1DER(const std::uint8_t* data, std::size_t size);

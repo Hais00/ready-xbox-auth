@@ -37,7 +37,8 @@ std::string completePayload(const JSON& options) {
     return stringField(options, "callback");
 }
 
-JSON run(AccountManager& accounts, std::string_view operation, const JSON& options, const Cancelled& cancelled) {
+JSON run(AccountManager& accounts, std::string_view operation, const JSON& options,
+         const Cancelled& cancelled, const InstallProgress& progress) {
     const auto profile = stringField(options, "profile");
     if (operation == "sign_in_begin") {
         return accounts.begin(profile);
@@ -57,6 +58,21 @@ JSON run(AccountManager& accounts, std::string_view operation, const JSON& optio
         const auto language = stringField(options, "language");
         return accounts.library(profile, market.empty() ? "US" : market,
                                 language.empty() ? "en-US" : language, cancelled);
+    }
+    if (operation == "install_plan") {
+        const auto market = stringField(options, "market");
+        return accounts.installPlan(profile, stringField(options, "productId"),
+                                    market.empty() ? "US" : market, cancelled);
+    }
+    if (operation == "package_install") {
+        const auto market = stringField(options, "market");
+        return accounts.installPackage(profile, stringField(options, "productId"),
+                                       stringField(options, "installDir"),
+                                       market.empty() ? "US" : market, cancelled, progress);
+    }
+    if (operation == "check_updates") {
+        const auto installs = options.find("installs");
+        return accounts.checkUpdates(profile, installs != options.end() ? *installs : JSON::array(), cancelled);
     }
     if (operation == "minecraft_status") {
         const auto renew = options.find("renew");
@@ -112,9 +128,10 @@ void ready_xbox_client_destroy(ready_xbox_client* client) {
     delete client;
 }
 
-int ready_xbox_execute(ready_xbox_client* client, const char* operation, const uint8_t* options,
-                       std::size_t optionsSize, ready_xbox_cancel_callback cancelled, void* context,
-                       uint8_t** output, std::size_t* outputSize) {
+int ready_xbox_execute_progress(ready_xbox_client* client, const char* operation, const uint8_t* options,
+                                std::size_t optionsSize, ready_xbox_cancel_callback cancelled,
+                                ready_xbox_progress_callback progress, void* context,
+                                uint8_t** output, std::size_t* outputSize) {
     if (!output || !outputSize) {
         return -1;
     }
@@ -130,7 +147,14 @@ int ready_xbox_execute(ready_xbox_client* client, const char* operation, const u
             if (cancelled) {
                 isCancelled = [=] { return cancelled(context) != 0; };
             }
-            result = run(client->accounts, operation, inputObject(options, optionsSize), isCancelled);
+            InstallProgress onProgress;
+            if (progress) {
+                onProgress = [=](const JSON& event) {
+                    const std::string text = event.dump(-1, ' ', false, JSON::error_handler_t::replace);
+                    progress(context, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+                };
+            }
+            result = run(client->accounts, operation, inputObject(options, optionsSize), isCancelled, onProgress);
             result["type"] = "result";
         } catch (const Error& error) {
             result = {{"type", "error"}, {"code", error.code}, {"message", error.what()}, {"status", error.status}};
@@ -141,6 +165,13 @@ int ready_xbox_execute(ready_xbox_client* client, const char* operation, const u
     } catch (...) {
         return -1;
     }
+}
+
+int ready_xbox_execute(ready_xbox_client* client, const char* operation, const uint8_t* options,
+                       std::size_t optionsSize, ready_xbox_cancel_callback cancelled, void* context,
+                       uint8_t** output, std::size_t* outputSize) {
+    return ready_xbox_execute_progress(client, operation, options, optionsSize, cancelled,
+                                       nullptr, context, output, outputSize);
 }
 
 void ready_xbox_free(uint8_t* output, std::size_t) {

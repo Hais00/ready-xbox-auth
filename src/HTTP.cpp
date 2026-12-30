@@ -9,7 +9,7 @@
 
 namespace ready::xbox {
 namespace {
-constexpr std::array<std::string_view, 10> hosts = {
+constexpr std::array<std::string_view, 12> hosts = {
     "https://login.microsoftonline.com/",
     "https://login.live.com/",
     "https://user.auth.xboxlive.com/",
@@ -20,6 +20,8 @@ constexpr std::array<std::string_view, 10> hosts = {
     "https://catalog.gamepass.com/",
     "https://displaycatalog.mp.microsoft.com/",
     "https://api.minecraftservices.com/",
+    "https://packagespc.xboxlive.com/",
+    "https://licensing.mp.microsoft.com/",
 };
 constexpr std::size_t maxBody = 8 * 1024 * 1024;
 
@@ -144,5 +146,89 @@ HTTPResponse systemHTTPS(const HTTPRequest& request) {
     }
     response.status = static_cast<int>(status);
     return response;
+}
+
+namespace {
+struct SinkContext {
+    const StreamSink* sink = nullptr;
+    bool failed = false;
+};
+
+std::size_t writeToSink(char* data, std::size_t size, std::size_t count, void* context) {
+    auto* ctx = static_cast<SinkContext*>(context);
+    const std::size_t total = size * count;
+    if (total == 0) return 0;
+    if (!ctx->sink || !(*ctx->sink)(data, total)) {
+        ctx->failed = true;
+        return 0;
+    }
+    return total;
+}
+
+bool isSafeHTTPSURL(std::string_view url) {
+    if (url.size() > 4096 || url.rfind("https://", 0) != 0) return false;
+    for (const unsigned char ch : url) {
+        if (ch <= 32 || ch >= 127) return false;
+    }
+    const std::size_t authEnd = url.find_first_of("/?#", 8);
+    const std::string_view authority = authEnd == url.npos ? url.substr(8) : url.substr(8, authEnd - 8);
+    return !authority.empty() && authority.find('@') == authority.npos;
+}
+}  // namespace
+
+int systemHTTPSRange(const std::string& url, std::uint64_t start, std::uint64_t endInclusive,
+                     const StreamSink& sink, const Cancelled& cancelled) {
+    if (!isSafeHTTPSURL(url) || endInclusive < start) {
+        throw Error("invalid_request", "Invalid CDN URL or range");
+    }
+    static const CURLcode initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (initialized != CURLE_OK) {
+        throw Error("network_error", "Could not start networking");
+    }
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+    if (!handle) {
+        throw Error("network_error", "Could not start networking");
+    }
+    const std::string range = std::to_string(start) + "-" + std::to_string(endInclusive);
+    SinkContext ctx{&sink, false};
+    const auto set = [&](CURLoption option, auto value) {
+        if (curl_easy_setopt(handle.get(), option, value) != CURLE_OK) {
+            throw Error("network_error", "Could not prepare CDN request");
+        }
+    };
+    set(CURLOPT_URL, url.c_str());
+    set(CURLOPT_RANGE, range.c_str());
+    set(CURLOPT_USERAGENT, "Ready/1 (ReadyXbox)");
+    set(CURLOPT_PROTOCOLS_STR, "https");
+    set(CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    set(CURLOPT_FOLLOWLOCATION, 1L);
+    set(CURLOPT_MAXREDIRS, 5L);
+    set(CURLOPT_PROXY, "");
+    set(CURLOPT_SSL_VERIFYPEER, 1L);
+    set(CURLOPT_SSL_VERIFYHOST, 2L);
+    set(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
+    set(CURLOPT_CONNECTTIMEOUT, 15L);
+    set(CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    set(CURLOPT_LOW_SPEED_TIME, 30L);
+    set(CURLOPT_NOSIGNAL, 1L);
+    set(CURLOPT_WRITEFUNCTION, writeToSink);
+    set(CURLOPT_WRITEDATA, &ctx);
+    if (cancelled) {
+        set(CURLOPT_NOPROGRESS, 0L);
+        set(CURLOPT_XFERINFOFUNCTION, checkCancellation);
+        set(CURLOPT_XFERINFODATA, &cancelled);
+    }
+    const auto result = curl_easy_perform(handle.get());
+    if (result == CURLE_ABORTED_BY_CALLBACK) {
+        throw Error("cancelled", "The request was cancelled");
+    }
+    if (ctx.failed) {
+        throw Error("storage", "Failed writing downloaded data");
+    }
+    long status = 0;
+    if (result != CURLE_OK || curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) {
+        throw Error("network_error", "The CDN could not be reached");
+    }
+    return static_cast<int>(status);
 }
 }

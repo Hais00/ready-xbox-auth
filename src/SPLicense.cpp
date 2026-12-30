@@ -33,9 +33,28 @@
 namespace ready::xbox {
 namespace {
 
+constexpr std::uint32_t kBlockEncryptedDeviceKey = 0x01u;
+constexpr std::uint32_t kBlockPackedContentKeys = 0xcau;
 constexpr std::uint32_t kBlockClepSignState = 0x12du;
 constexpr std::uint32_t kBlockLicenseDeviceId = 0xd2u;
 constexpr std::uint32_t kBlockDeviceLicenseDeviceId = 0x02u;
+
+std::uint16_t readLE16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+}
+
+std::uint64_t readBE64(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+void writeBE64(std::uint8_t* p, std::uint64_t v) {
+    for (int i = 7; i >= 0; --i) {
+        p[i] = static_cast<std::uint8_t>(v & 0xffu);
+        v >>= 8;
+    }
+}
 
 std::uint32_t readLE32(const std::uint8_t* p) {
     return static_cast<std::uint32_t>(p[0]) |
@@ -119,6 +138,30 @@ SPLicenseData parseSPLicenseBase64(std::string_view base64Data) {
             std::array<std::uint8_t, 4096> state{};
             std::memcpy(state.data(), bytes + pos, state.size());
             license.clepSignState = state;
+        } else if (blockID == kBlockEncryptedDeviceKey) {
+            if (size != 4096) {
+                throw Error("invalid_response", "Invalid EncryptedDeviceKey size");
+            }
+            std::array<std::uint8_t, 4096> edk{};
+            std::memcpy(edk.data(), bytes + pos, edk.size());
+            license.encryptedDeviceKey = edk;
+        } else if (blockID == kBlockPackedContentKeys) {
+            std::size_t inner = 0;
+            while (inner < size) {
+                if (size - inner < 4) {
+                    throw Error("invalid_response", "Truncated PackedContentKey header");
+                }
+                const std::size_t idLen = readLE16(bytes + pos + inner);
+                const std::size_t keyLen = readLE16(bytes + pos + inner + 2);
+                inner += 4;
+                if (idLen < 16 || keyLen != 40 || size - inner < idLen + keyLen) {
+                    throw Error("invalid_response", "Invalid PackedContentKey record");
+                }
+                std::array<std::uint8_t, 40> packed{};
+                std::memcpy(packed.data(), bytes + pos + inner + idLen, packed.size());
+                license.packedContentKeys.push_back(packed);
+                inner += idLen + keyLen;
+            }
         } else if (blockID == kBlockLicenseDeviceId || blockID == kBlockDeviceLicenseDeviceId) {
             license.deviceID = hexEncode(bytes + pos, size);
         }
@@ -154,6 +197,63 @@ std::array<std::uint8_t, 32> decryptClepHmacSecret(const std::string& rawBinaryS
     std::array<std::uint8_t, 32> secret{};
     std::memcpy(secret.data(), decrypted.data() + 12, secret.size());
     return secret;
+}
+
+std::array<std::uint8_t, 16> deriveDeviceKey(const std::array<std::uint8_t, 4096>& rawEncryptedDeviceKey) {
+    // EncryptedDeviceKey (packed): size(u16 at 0), version(u32 at 2), key_schedule[58] (232B at 6),
+    // _unknown1[280] (238..518), device_key[16] (518..534).
+    const std::uint32_t version = readLE32(rawEncryptedDeviceKey.data() + 2);
+    if (version != 4u) {
+        throw Error("invalid_response", "Unsupported EncryptedDeviceKey version");
+    }
+    std::array<std::uint8_t, 16> deviceKey{};
+    decryptAES128CBCZeroIV(rawEncryptedDeviceKey.data() + 6,
+                           rawEncryptedDeviceKey.data() + 518,
+                           deviceKey.data(), deviceKey.size());
+    return deviceKey;
+}
+
+std::array<std::uint8_t, 32> unwrapContentKeyAES128(const std::array<std::uint8_t, 40>& packedKey,
+                                                    const std::array<std::uint8_t, 16>& deviceKey) {
+    // RFC 3394 AES-128 Key Unwrap (40 bytes -> 32-byte key, AIV = 0xA6A6A6A6A6A6A6A6).
+    std::uint64_t a = readBE64(packedKey.data());
+    std::array<std::uint64_t, 4> r{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        r[i] = readBE64(packedKey.data() + 8 + i * 8);
+    }
+
+    CCCryptorRef cryptor = nullptr;
+    if (CCCryptorCreate(kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode,
+                        deviceKey.data(), deviceKey.size(), nullptr, &cryptor) != kCCSuccess) {
+        throw Error("internal_error", "Failed to initialize key unwrap cipher");
+    }
+
+    std::uint8_t inBlock[16]{};
+    std::uint8_t outBlock[16]{};
+    for (int j = 5; j >= 0; --j) {
+        for (int i = 4; i >= 1; --i) {
+            const std::uint64_t t = static_cast<std::uint64_t>(4 * j + i);
+            writeBE64(inBlock, a ^ t);
+            writeBE64(inBlock + 8, r[static_cast<std::size_t>(i - 1)]);
+            std::size_t moved = 0;
+            const CCCryptorStatus st = CCCryptorUpdate(cryptor, inBlock, 16, outBlock, 16, &moved);
+            if (st != kCCSuccess || moved != 16) {
+                CCCryptorRelease(cryptor);
+                throw Error("internal_error", "Key unwrap failed");
+            }
+            a = readBE64(outBlock);
+            r[static_cast<std::size_t>(i - 1)] = readBE64(outBlock + 8);
+        }
+    }
+    CCCryptorRelease(cryptor);
+    if (a != 0xA6A6A6A6A6A6A6A6ULL) {
+        throw Error("invalid_response", "Content key authentication failed");
+    }
+    std::array<std::uint8_t, 32> key{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        writeBE64(key.data() + i * 8, r[i]);
+    }
+    return key;
 }
 
 }  // namespace ready::xbox

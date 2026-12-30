@@ -51,6 +51,7 @@ add_library(ReadyXboxCore STATIC
   src/SPLicense.cpp
   src/StoreLibrary.cpp
   src/XboxLive.cpp
+  src/XboxStoreInstall.cpp
 )
 target_include_directories(ReadyXboxCore PUBLIC include)
 target_include_directories(ReadyXboxCore SYSTEM PUBLIC "${READY_XBOX_JSON_INCLUDE}" "${sdk}/usr/include/libxml2")

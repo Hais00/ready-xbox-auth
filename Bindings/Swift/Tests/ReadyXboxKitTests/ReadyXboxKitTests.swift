@@ -72,6 +72,7 @@ final class ReadyXboxKitTests: XCTestCase {
     XCTAssertEqual(page.headers["cxh-protocol"], "TokenBroker")
     XCTAssertNotNil(page.userAgent)
     XCTAssertEqual(code { _ = try broker.library(profile: profile) }, "not_signed_in")
+    XCTAssertEqual(code { _ = try broker.installPlan(profile: profile, productID: "9TEST0000001") }, "not_signed_in")
     XCTAssertEqual(code { _ = try broker.minecraftStatus(profile: profile) }, "not_signed_in")
     XCTAssertEqual(code { _ = try broker.minecraftLaunchCredentials(profile: profile) }, "not_signed_in")
     XCTAssertNoThrow(try broker.signOut(profile: profile))

@@ -134,8 +134,9 @@ std::unique_lock<std::timed_mutex> waitForExchange(std::timed_mutex& mutex, cons
 }  // namespace
 
 AccountManager::AccountManager(ClientConfiguration client, std::shared_ptr<CredentialStore> store,
-                               Transport transport, Clock clock)
+                               Transport transport, Clock clock, RangeDownloader rangeDownloader)
     : client_(std::move(client)), store_(std::move(store)), transport_(transport), clock_(clock),
+      rangeDownloader_(std::move(rangeDownloader)),
       identities_(std::move(transport), std::move(clock)) {
     // Microsoft writes the audience in lower case.
     for (auto& character : client_.clientID) {
@@ -710,6 +711,138 @@ JSON AccountManager::minecraftLaunchCredentials(const std::string& profile, cons
     }
     auto result = mc.launchCredentialsJSON(clock_());
     mc.clearSecret();
+    return result;
+}
+
+JSON AccountManager::installPlan(const std::string& profile, const std::string& productID,
+                                 const std::string& market, const Cancelled& cancelled) {
+    if (!isTokenBroker()) {
+        throw Error("unsupported_operation", "Microsoft Store installs require TokenBroker sign-in");
+    }
+    const auto entry = state(profile);
+    const auto exchange = waitForExchange(entry->exchange, cancelled);
+    std::optional<TokenBrokerRecord> record;
+    std::uint64_t signOuts;
+    {
+        std::lock_guard lock(mutex_);
+        signOuts = entry->signOuts;
+        record = loadTokenBroker(profile);
+        if (!record) {
+            forget(*entry);
+            throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+        }
+    }
+    LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+    std::pair<std::string, std::string> tickets;
+    try {
+        tickets = requestXboxLiveTicket(record->userToken, record->username, deviceToken,
+                                        transport_, clock_, cancelled);
+    } catch (const Error& err) {
+        if (err.code == "session_expired") {
+            std::lock_guard lock(mutex_);
+            if (entry->signOuts == signOuts) discard(profile, *entry);
+        }
+        throw;
+    }
+    wipe(record->userToken.tokenXML);
+    wipe(tickets.first);
+    auto plan = buildStoreInstallPlan(productID, tickets.second, market, transport_, cancelled);
+    wipe(tickets.second);
+    return plan;
+}
+
+JSON AccountManager::installPackage(const std::string& profile, const std::string& productID,
+                                    const std::string& installDir, const std::string& market,
+                                    const Cancelled& cancelled, const InstallProgress& progress) {
+    if (!isTokenBroker()) {
+        throw Error("unsupported_operation", "Microsoft Store installs require TokenBroker sign-in");
+    }
+    const auto entry = state(profile);
+    const auto exchange = waitForExchange(entry->exchange, cancelled);
+    std::optional<TokenBrokerRecord> record;
+    std::string deviceSPLicense;
+    std::uint64_t signOuts;
+    {
+        std::lock_guard lock(mutex_);
+        signOuts = entry->signOuts;
+        record = loadTokenBroker(profile);
+        if (!record) {
+            forget(*entry);
+            throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+        }
+        if (auto rawDevice = store_->load(std::string(kDeviceCredentialKey))) {
+            const auto parsed = JSON::parse(*rawDevice, nullptr, false);
+            wipe(*rawDevice);
+            deviceSPLicense = stringField(parsed, "splicense");
+        }
+    }
+    LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+    if (deviceSPLicense.empty()) {
+        std::lock_guard lock(mutex_);
+        if (auto rawDevice = store_->load(std::string(kDeviceCredentialKey))) {
+            const auto parsed = JSON::parse(*rawDevice, nullptr, false);
+            wipe(*rawDevice);
+            deviceSPLicense = stringField(parsed, "splicense");
+        }
+    }
+    std::pair<std::string, std::string> xblTickets;
+    StoreTickets storeTickets;
+    try {
+        xblTickets = requestXboxLiveTicket(record->userToken, record->username, deviceToken,
+                                           transport_, clock_, cancelled);
+        storeTickets = requestStoreTickets(record->userToken, record->username, record->puid,
+                                           deviceToken, transport_, clock_, cancelled);
+    } catch (const Error& err) {
+        if (err.code == "session_expired") {
+            std::lock_guard lock(mutex_);
+            if (entry->signOuts == signOuts) discard(profile, *entry);
+        }
+        throw;
+    }
+    wipe(record->userToken.tokenXML);
+    wipe(xblTickets.first);
+    auto result = installStorePackage(productID, installDir, xblTickets.second, storeTickets,
+                                      deviceSPLicense, market, transport_, rangeDownloader_,
+                                      clock_, cancelled, progress);
+    wipe(xblTickets.second);
+    wipe(storeTickets.device);
+    wipe(storeTickets.user);
+    return result;
+}
+
+JSON AccountManager::checkUpdates(const std::string& profile, const JSON& installs, const Cancelled& cancelled) {
+    if (!isTokenBroker()) {
+        throw Error("unsupported_operation", "Microsoft Store updates require TokenBroker sign-in");
+    }
+    const auto entry = state(profile);
+    const auto exchange = waitForExchange(entry->exchange, cancelled);
+    std::optional<TokenBrokerRecord> record;
+    std::uint64_t signOuts;
+    {
+        std::lock_guard lock(mutex_);
+        signOuts = entry->signOuts;
+        record = loadTokenBroker(profile);
+        if (!record) {
+            forget(*entry);
+            throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+        }
+    }
+    LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+    std::pair<std::string, std::string> tickets;
+    try {
+        tickets = requestXboxLiveTicket(record->userToken, record->username, deviceToken,
+                                        transport_, clock_, cancelled);
+    } catch (const Error& err) {
+        if (err.code == "session_expired") {
+            std::lock_guard lock(mutex_);
+            if (entry->signOuts == signOuts) discard(profile, *entry);
+        }
+        throw;
+    }
+    wipe(record->userToken.tokenXML);
+    wipe(tickets.first);
+    auto result = checkStoreUpdates(tickets.second, installs, transport_, cancelled);
+    wipe(tickets.second);
     return result;
 }
 
