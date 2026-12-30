@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <ready/xbox/AccountManager.hpp>
 #include <ready/xbox/LiveAuth.hpp>
+#include <ready/xbox/MinecraftAuth.hpp>
 #include <ready/xbox/StoreLibrary.hpp>
 
 #include <CommonCrypto/CommonCryptor.h>
@@ -604,6 +605,67 @@ void testTokenBrokerEndToEndAndLibrary() {
     check(store->load(std::string(kDeviceTokenKey)).has_value(), "signOut keeps device STS token");
 }
 
+void testMinecraftServicesAuth() {
+    std::int64_t now = 1767225600;
+    auto clock = [&] { return now; };
+    bool sawMCRelyingParty = false;
+    bool profileExists = true;
+    bool ownsJava = true;
+    int xstsStatus = 200;
+
+    Transport transport = [&](const HTTPRequest& req) -> HTTPResponse {
+        if (req.url == "https://user.auth.xboxlive.com/user/authenticate") {
+            return {200, R"({"Token":"UTOK","DisplayClaims":{"xui":[{"uhs":"U1"}]}})"};
+        }
+        if (req.url == "https://xsts.auth.xboxlive.com/xsts/authorize") {
+            const auto body = parseObject(req.body);
+            sawMCRelyingParty = (body["RelyingParty"] == "rp://api.minecraftservices.com/");
+            if (xstsStatus != 200) {
+                return {xstsStatus, R"({"XErr":0})"};
+            }
+            return {200, R"({"Token":"MC_XSTS","DisplayClaims":{"xui":[{"uhs":"U1","xid":"2535123456"}]}})"};
+        }
+        if (req.url == "https://api.minecraftservices.com/authentication/login_with_xbox") {
+            const auto body = parseObject(req.body);
+            check(body["identityToken"] == "XBL3.0 x=U1;MC_XSTS", "login_with_xbox identityToken");
+            return {200, R"({"access_token":"SECRET_MC_JWT","expires_in":86400})"};
+        }
+        if (req.url == "https://api.minecraftservices.com/entitlements/mcstore") {
+            return {200, ownsJava
+                ? R"({"items":[{"name":"product_minecraft"},{"name":"game_minecraft"}]})"
+                : R"({"items":[]})"};
+        }
+        if (req.url == "https://api.minecraftservices.com/minecraft/profile") {
+            return profileExists
+                ? HTTPResponse{200, R"({"id":"0123456789abcdef0123456789abcdef","name":"ReadyCrafter"})"}
+                : HTTPResponse{404, R"({"error":"NOT_FOUND"})"};
+        }
+        return {404, {}};
+    };
+
+    auto ok = authenticateMinecraftFromTicket("d=TICKET", "2535123456", transport, clock);
+    check(sawMCRelyingParty, "XSTS requests rp://api.minecraftservices.com/");
+    check(ok.available && ok.ownsJava && ok.hasProfile, "Minecraft Java owned with profile");
+    check(ok.username == "ReadyCrafter", "Minecraft username");
+    const JSON status = ok.statusJSON(now);
+    check(status.dump().find("SECRET_MC_JWT") == std::string::npos, "status leaks no MC token");
+    const JSON creds = ok.launchCredentialsJSON(now);
+    check(creds["accessToken"] == "SECRET_MC_JWT", "launch credentials include accessToken");
+
+    profileExists = false;
+    auto noProfile = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(noProfile.ownsJava && !noProfile.hasProfile && noProfile.reason == "minecraft_no_profile",
+          "missing Minecraft profile reported");
+
+    ownsJava = false;
+    auto unowned = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!unowned.ownsJava && unowned.reason == "minecraft_not_owned", "unowned Minecraft reported");
+
+    xstsStatus = 403;
+    auto refused = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!refused.available && refused.reason == "minecraft_auth_refused", "XSTS refusal reported");
+}
+
 }  // namespace
 
 int main() {
@@ -612,6 +674,7 @@ int main() {
     testAESAndXMLDSig();
     testStoreHelpers();
     testTokenBrokerEndToEndAndLibrary();
+    testMinecraftServicesAuth();
     std::cout << "LiveTests OK\n";
     return 0;
 }

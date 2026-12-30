@@ -63,6 +63,43 @@ public enum ReadyXboxCompleteOutcome: Equatable, Sendable {
   case continueSignIn(attempt: String, url: URL, expiresIn: TimeInterval)
 }
 
+public struct ReadyXboxMinecraftStatus: Equatable, Sendable {
+  public let available: Bool
+  public let ownsJava: Bool
+  public let hasProfile: Bool
+  public let uuid: String
+  public let username: String
+  public let reason: String
+  public let expiresIn: TimeInterval
+
+  public init(available: Bool, ownsJava: Bool, hasProfile: Bool, uuid: String, username: String,
+              reason: String, expiresIn: TimeInterval) {
+    self.available = available
+    self.ownsJava = ownsJava
+    self.hasProfile = hasProfile
+    self.uuid = uuid
+    self.username = username
+    self.reason = reason
+    self.expiresIn = expiresIn
+  }
+}
+
+public struct ReadyXboxMinecraftCredentials: Equatable, Sendable {
+  public let accessToken: String
+  public let uuid: String
+  public let username: String
+  public let xuid: String
+  public let expiresIn: TimeInterval
+
+  public init(accessToken: String, uuid: String, username: String, xuid: String, expiresIn: TimeInterval) {
+    self.accessToken = accessToken
+    self.uuid = uuid
+    self.username = username
+    self.xuid = xuid
+    self.expiresIn = expiresIn
+  }
+}
+
 /// Requests block: use a background thread. Tokens stay in the framework and in the keychain.
 public final class ReadyXboxClient: @unchecked Sendable {
   public typealias Cancelled = @Sendable () -> Bool
@@ -126,6 +163,36 @@ public final class ReadyXboxClient: @unchecked Sendable {
   public func library(profile: UUID, market: String = "US", language: String = "en-US",
                       cancelled: Cancelled? = nil) throws -> [String: Any] {
     try request("library", profile: profile, options: ["market": market, "language": language], cancelled: cancelled)
+  }
+
+  public func minecraftStatus(profile: UUID, renew: Bool = false,
+                              cancelled: Cancelled? = nil) throws -> ReadyXboxMinecraftStatus {
+    let value = try request("minecraft_status", profile: profile, options: ["renew": renew], cancelled: cancelled)
+    return ReadyXboxMinecraftStatus(
+      available: value["available"] as? Bool == true,
+      ownsJava: value["ownsJava"] as? Bool == true,
+      hasProfile: value["hasProfile"] as? Bool == true,
+      uuid: value["uuid"] as? String ?? "",
+      username: value["username"] as? String ?? "",
+      reason: value["reason"] as? String ?? "",
+      expiresIn: value["expiresIn"] as? Double ?? 0
+    )
+  }
+
+  public func minecraftLaunchCredentials(profile: UUID,
+                                         cancelled: Cancelled? = nil) throws -> ReadyXboxMinecraftCredentials {
+    let value = try request("minecraft_launch_credentials", profile: profile, cancelled: cancelled)
+    guard let token = value["accessToken"] as? String, !token.isEmpty,
+          let uuid = value["uuid"] as? String, !uuid.isEmpty,
+          let username = value["username"] as? String, !username.isEmpty
+    else { throw Self.invalidResponse }
+    return ReadyXboxMinecraftCredentials(
+      accessToken: token,
+      uuid: uuid,
+      username: username,
+      xuid: value["xuid"] as? String ?? "",
+      expiresIn: value["expiresIn"] as? Double ?? 0
+    )
   }
 
   /// With its identifier, also undoes an attempt that connected before the person went back.

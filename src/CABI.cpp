@@ -58,6 +58,13 @@ JSON run(AccountManager& accounts, std::string_view operation, const JSON& optio
         return accounts.library(profile, market.empty() ? "US" : market,
                                 language.empty() ? "en-US" : language, cancelled);
     }
+    if (operation == "minecraft_status") {
+        const auto renew = options.find("renew");
+        return accounts.minecraftStatus(profile, renew != options.end() && *renew == true, cancelled);
+    }
+    if (operation == "minecraft_launch_credentials") {
+        return accounts.minecraftLaunchCredentials(profile, cancelled);
+    }
     if (operation == "session_stored") {
         return accounts.stored(profile);
     }

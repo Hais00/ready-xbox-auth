@@ -4,6 +4,7 @@
 #include "CredentialStore.hpp"
 #include "Identity.hpp"
 #include "LiveAuth.hpp"
+#include "MinecraftAuth.hpp"
 #include "OAuth.hpp"
 #include "XboxLive.hpp"
 
@@ -43,6 +44,10 @@ public:
     /// Requires a TokenBroker session (`clientID` empty).
     JSON library(const std::string& profile, const std::string& market = "US",
                  const std::string& language = "en-US", const Cancelled& cancelled = {});
+    /// Checks Minecraft Java ownership and profile using the profile's TokenBroker session. No token returned.
+    JSON minecraftStatus(const std::string& profile, bool renew = false, const Cancelled& cancelled = {});
+    /// Returns short-lived Minecraft Java launch credentials strictly for spawning the local game JVM.
+    JSON minecraftLaunchCredentials(const std::string& profile, const Cancelled& cancelled = {});
     /// {stored, accountID, displayName} without the network. Also true for a session of another client ID,
     /// which this one cannot use but can remove.
     JSON stored(const std::string& profile);
@@ -63,6 +68,7 @@ private:
     void discard(const std::string& profile, Profile& entry);
     JSON describe(const Profile& entry) const;
     LegacyToken ensureDeviceLocked(const Cancelled& cancelled, bool forceReauth = false);
+    MinecraftSession resolveMinecraft(const std::string& profile, bool renew, const Cancelled& cancelled);
 
     ClientConfiguration client_;
     std::shared_ptr<CredentialStore> store_;

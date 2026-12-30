@@ -72,6 +72,8 @@ final class ReadyXboxKitTests: XCTestCase {
     XCTAssertEqual(page.headers["cxh-protocol"], "TokenBroker")
     XCTAssertNotNil(page.userAgent)
     XCTAssertEqual(code { _ = try broker.library(profile: profile) }, "not_signed_in")
+    XCTAssertEqual(code { _ = try broker.minecraftStatus(profile: profile) }, "not_signed_in")
+    XCTAssertEqual(code { _ = try broker.minecraftLaunchCredentials(profile: profile) }, "not_signed_in")
     XCTAssertNoThrow(try broker.signOut(profile: profile))
     let web = try client(redirect: "https://ready.example/auth")
     XCTAssertEqual(code { _ = try web.beginSignIn(profile: profile) }, "oauth_configuration_invalid")

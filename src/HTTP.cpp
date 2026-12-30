@@ -9,7 +9,7 @@
 
 namespace ready::xbox {
 namespace {
-constexpr std::array<std::string_view, 9> hosts = {
+constexpr std::array<std::string_view, 10> hosts = {
     "https://login.microsoftonline.com/",
     "https://login.live.com/",
     "https://user.auth.xboxlive.com/",
@@ -19,6 +19,7 @@ constexpr std::array<std::string_view, 9> hosts = {
     "https://beige.xboxservices.com/",
     "https://catalog.gamepass.com/",
     "https://displaycatalog.mp.microsoft.com/",
+    "https://api.minecraftservices.com/",
 };
 constexpr std::size_t maxBody = 8 * 1024 * 1024;
 

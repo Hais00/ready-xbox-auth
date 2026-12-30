@@ -46,6 +46,7 @@ add_library(ReadyXboxCore STATIC
   src/HTTP.cpp
   src/Identity.cpp
   src/LiveSOAP.cpp
+  src/MinecraftAuth.cpp
   src/OAuth.cpp
   src/SPLicense.cpp
   src/StoreLibrary.cpp

@@ -118,6 +118,7 @@ struct AccountManager::Profile {
     bool tokenBrokerActive = false;
     std::int64_t expiresAt = 0;
     XboxAccess xbox;
+    MinecraftSession minecraft;
 };
 
 namespace {
@@ -145,6 +146,7 @@ AccountManager::AccountManager(ClientConfiguration client, std::shared_ptr<Crede
 AccountManager::~AccountManager() {
     for (auto& [name, entry] : profiles_) {
         wipe(entry->accessToken);
+        entry->minecraft.clearSecret();
     }
 }
 
@@ -247,6 +249,8 @@ void AccountManager::discard(const std::string& profile, Profile& entry) {
 
 void AccountManager::forget(Profile& entry) {
     wipe(entry.accessToken);
+    entry.minecraft.clearSecret();
+    entry.minecraft = {};
     entry.tokenBrokerActive = false;
     entry.connectedBy.clear();
     entry.accountID.clear();
@@ -626,6 +630,86 @@ JSON AccountManager::library(const std::string& profile, const std::string& mark
     auto result = syncXboxLibrary(tickets, market, language, transport_, clock_, cancelled);
     wipe(tickets.device);
     wipe(tickets.user);
+    return result;
+}
+
+MinecraftSession AccountManager::resolveMinecraft(const std::string& profile, bool renew,
+                                                  const Cancelled& cancelled) {
+    if (!isTokenBroker()) {
+        throw Error("unsupported_operation", "Minecraft authentication requires TokenBroker sign-in");
+    }
+    const auto entry = state(profile);
+    const auto exchange = waitForExchange(entry->exchange, cancelled);
+    std::optional<TokenBrokerRecord> record;
+    std::uint64_t signOuts;
+    {
+        std::lock_guard lock(mutex_);
+        signOuts = entry->signOuts;
+        if (!renew && entry->minecraft.available &&
+            entry->minecraft.expiresAt - renewalMargin > clock_()) {
+            return entry->minecraft;
+        }
+        record = loadTokenBroker(profile);
+        if (!record) {
+            forget(*entry);
+            throw Error("not_signed_in", "No Microsoft account is connected to this profile");
+        }
+    }
+
+    LegacyToken deviceToken = ensureDeviceLocked(cancelled);
+    std::pair<std::string, std::string> tickets;
+    try {
+        tickets = requestXboxLiveTicket(record->userToken, record->username, deviceToken,
+                                        transport_, clock_, cancelled);
+    } catch (const Error& err) {
+        if (err.code == "session_expired") {
+            std::lock_guard lock(mutex_);
+            if (entry->signOuts == signOuts) {
+                discard(profile, *entry);
+            }
+        }
+        throw;
+    }
+    wipe(record->userToken.tokenXML);
+    wipe(tickets.first);
+
+    MinecraftSession mc = authenticateMinecraftFromTicket(
+        tickets.second, record->xuid, transport_, clock_, cancelled);
+    wipe(tickets.second);
+
+    std::lock_guard lock(mutex_);
+    if (entry->signOuts != signOuts) {
+        mc.clearSecret();
+        throwCancelled();
+    }
+    entry->minecraft.clearSecret();
+    entry->minecraft = mc;
+    return mc;
+}
+
+JSON AccountManager::minecraftStatus(const std::string& profile, bool renew, const Cancelled& cancelled) {
+    auto mc = resolveMinecraft(profile, renew, cancelled);
+    mc.clearSecret();
+    return mc.statusJSON(clock_());
+}
+
+JSON AccountManager::minecraftLaunchCredentials(const std::string& profile, const Cancelled& cancelled) {
+    auto mc = resolveMinecraft(profile, false, cancelled);
+    if (!mc.available) {
+        mc.clearSecret();
+        throw Error(mc.reason.empty() ? "minecraft_auth_refused" : mc.reason,
+                    "Minecraft authentication failed");
+    }
+    if (!mc.ownsJava) {
+        mc.clearSecret();
+        throw Error("minecraft_not_owned", "This Microsoft account does not own Minecraft: Java Edition");
+    }
+    if (!mc.hasProfile || mc.accessToken.empty()) {
+        mc.clearSecret();
+        throw Error("minecraft_no_profile", "This Microsoft account has no Minecraft Java profile yet");
+    }
+    auto result = mc.launchCredentialsJSON(clock_());
+    mc.clearSecret();
     return result;
 }
 

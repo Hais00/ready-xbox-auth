@@ -48,6 +48,9 @@ typedef int (*ready_xbox_cancel_callback)(void* context);
 //   session_stored                               -> stored, accountID, displayName. Never uses the network
 //   library            market, language (opt.)   -> version, syncedAt, market, subscriptions, gamePass,
 //                                                   gamePassRecent, games (Ready Game JSON objects)
+//   minecraft_status   renew (optional)          -> available, ownsJava, hasProfile, uuid, username, reason, expiresIn
+//   minecraft_launch_credentials                 -> accessToken, uuid, username, xuid, expiresIn
+//                                                   (strictly for spawning the local Minecraft Java JVM; do not log)
 //   sign_out                                     -> nothing (keeps device registration)
 // account is accountID, displayName, expiresIn and xbox { status, reason or gamertag }. The Microsoft
 // sign-in and the access to Xbox Live are separate: an account can be connected without the second.
