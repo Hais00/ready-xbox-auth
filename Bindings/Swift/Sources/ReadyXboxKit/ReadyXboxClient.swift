@@ -92,8 +92,9 @@ public final class ReadyXboxClient: @unchecked Sendable {
                         options: ["attempt": attempt, "callback": callback.absoluteString], cancelled: cancelled))
   }
 
-  public func cancelSignIn(profile: UUID) throws {
-    _ = try request("sign_in_cancel", profile: profile)
+  /// With its identifier, also undoes an attempt that connected before the person went back.
+  public func cancelSignIn(profile: UUID, attempt: String? = nil) throws {
+    _ = try request("sign_in_cancel", profile: profile, options: attempt.map { ["attempt": $0] } ?? [:])
   }
 
   public func restore(profile: UUID, renew: Bool = false, cancelled: Cancelled? = nil) throws -> ReadyXboxAccount {

@@ -39,7 +39,7 @@ JSON run(AccountManager& accounts, std::string_view operation, const JSON& optio
         return accounts.stored(profile);
     }
     if (operation == "sign_in_cancel") {
-        accounts.cancel(profile);
+        accounts.cancel(profile, stringField(options, "attempt"));
     } else if (operation == "sign_out") {
         accounts.signOut(profile);
     } else {

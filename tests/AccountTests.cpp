@@ -235,7 +235,6 @@ void separatesProfiles() {
     // A record moved under another profile is not a session of it.
     test.store->save("profile-third", *test.store->load(home));
     expectError("not_signed_in", "a copied record", [&] { test.accounts->restore("profile-third"); });
-    require(!test.store->load("profile-third"), "a copied record was kept");
     test.accounts->signOut(home);
     require(test.accounts->restore(guest) == bob && !test.store->load(home), "sign-out of one profile");
     // The same account may be used by two profiles, and one signs out.
@@ -245,6 +244,10 @@ void separatesProfiles() {
 
     const auto other = test.make(true, "22222222-2222-3333-4444-555555555555");
     expectError("not_signed_in", "another client ID", [&] { other->restore(guest); });
+    require(other->stored(guest).at("displayName") == "BobTag", "its session can still be seen and removed");
+    require(test.accounts->restore(guest, true) == bob, "another client ID removed the session");
+    other->signOut(guest);
+    require(!test.store->load(guest), "sign-out of another client's session");
 }
 
 void cancels() {
@@ -265,6 +268,18 @@ void cancels() {
         expectError("cancelled", "a sign-out during the exchange", [&] { test.signIn(home, "alice"); });
     }
     require(!test.store->load(home), "a cancelled sign-in was stored");
+
+    // The person went back just after the session was stored and before the app showed it.
+    page = test.accounts->begin(home);
+    test.accounts->complete(home, page.at("attempt"), test.microsoft.signIn(page.at("url"), "alice"));
+    test.accounts->cancel(home, page.at("attempt"));
+    require(!test.store->load(home), "a late cancellation left the account connected");
+    expectError("not_signed_in", "a late cancellation", [&] { test.accounts->restore(home); });
+    const auto old = page.at("attempt").get<std::string>();
+    test.signIn(home, "alice");
+    test.accounts->cancel(home, old);
+    require(test.store->load(home).has_value(), "an old attempt removed a newer session");
+    test.accounts->signOut(home);
 
     // The connected account stays when a new sign-in is abandoned.
     const auto alice = test.signIn(home, "alice");

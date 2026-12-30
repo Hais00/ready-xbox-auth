@@ -40,7 +40,7 @@ typedef int (*ready_xbox_cancel_callback)(void* context);
 // Blocking. options is a UTF-8 JSON object with "profile", the identifier of a launcher profile, and:
 //   sign_in_begin                             -> attempt, url, callbackScheme, expiresIn
 //   sign_in_complete   attempt, callback      -> account
-//   sign_in_cancel                            -> nothing
+//   sign_in_cancel     attempt (optional)     -> nothing. With the attempt, also undoes its completion
 //   session_restore    renew (optional)       -> account
 //   session_stored                            -> stored, accountID, displayName. Never uses the network
 //   sign_out                                  -> nothing

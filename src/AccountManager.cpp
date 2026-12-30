@@ -54,6 +54,8 @@ struct AccountManager::Profile {
 
     // The rest is guarded by AccountManager::mutex_.
     std::optional<Attempt> attempt;
+    /// The attempt that stored the current session, until a renewal.
+    std::string connectedBy;
     std::uint64_t attempts = 0;
     std::uint64_t signOuts = 0;
     std::string accountID;
@@ -103,8 +105,9 @@ std::shared_ptr<AccountManager::Profile> AccountManager::state(const std::string
     return entry;
 }
 
-/// A record of another profile or client ID is not a session of this one.
-std::optional<AccountManager::Record> AccountManager::load(const std::string& profile) {
+/// A record of another profile or client ID is not a session of this one. It is left alone: Ready may
+/// have been started once with another client.
+std::optional<AccountManager::Record> AccountManager::load(const std::string& profile, bool anyClient) {
     auto secret = store_->load(profile);
     if (!secret) {
         return std::nullopt;
@@ -114,7 +117,8 @@ std::optional<AccountManager::Record> AccountManager::load(const std::string& pr
     Record record{stringField(value, "subject"), stringField(value, "name"), stringField(value, "gamertag"),
                   stringField(value, "refreshToken")};
     const bool valid = value.is_object() && value.contains("version") && value.at("version") == 1 &&
-        stringField(value, "profile") == profile && stringField(value, "clientID") == client_.clientID &&
+        stringField(value, "profile") == profile &&
+        (anyClient || stringField(value, "clientID") == client_.clientID) &&
         isVisible(record.subject, 512) && isVisible(record.refreshToken, 16384);
     return valid ? std::optional(std::move(record)) : std::nullopt;
 }
@@ -134,12 +138,17 @@ void AccountManager::save(const std::string& profile, const Record& record) {
 }
 
 void AccountManager::discard(const std::string& profile, Profile& entry) {
+    forget(entry);
+    store_->remove(profile);
+}
+
+void AccountManager::forget(Profile& entry) {
     wipe(entry.accessToken);
+    entry.connectedBy.clear();
     entry.accountID.clear();
     entry.displayName.clear();
     entry.expiresAt = 0;
     entry.xbox = {};
-    store_->remove(profile);
 }
 
 JSON AccountManager::describe(const Profile& entry) const {
@@ -166,11 +175,14 @@ JSON AccountManager::begin(const std::string& profile) {
     return result;
 }
 
-void AccountManager::cancel(const std::string& profile) {
+void AccountManager::cancel(const std::string& profile, const std::string& attempt) {
     const auto entry = state(profile);
     std::lock_guard lock(mutex_);
     ++entry->attempts;
     entry->attempt.reset();
+    if (!attempt.empty() && equalSecrets(entry->connectedBy, attempt)) {
+        discard(profile, *entry);
+    }
 }
 
 JSON AccountManager::complete(const std::string& profile, const std::string& attemptID, const std::string& callback,
@@ -214,6 +226,7 @@ JSON AccountManager::complete(const std::string& profile, const std::string& att
     entry->accessToken = std::move(tokens.accessToken);
     entry->expiresAt = tokens.expiresAt;
     entry->xbox = std::move(xbox);
+    entry->connectedBy = attemptID;
     return describe(*entry);
 }
 
@@ -236,7 +249,7 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
         }
         record = load(profile);
         if (!record) {
-            discard(profile, *entry);
+            forget(*entry);
             throw Error("not_signed_in", "No Microsoft account is connected to this profile");
         }
         if (current) {
@@ -274,6 +287,7 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
             record->refreshToken = std::move(tokens.refreshToken);
         }
         save(profile, *record);
+        entry->connectedBy.clear();
         wipe(entry->accessToken);
         entry->accessToken = std::move(tokens.accessToken);
         entry->expiresAt = tokens.expiresAt;
@@ -303,7 +317,7 @@ JSON AccountManager::restore(const std::string& profile, bool renew, const Cance
 JSON AccountManager::stored(const std::string& profile) {
     state(profile);
     std::lock_guard lock(mutex_);
-    auto record = load(profile);
+    auto record = load(profile, true);
     if (!record) {
         return {{"stored", false}};
     }

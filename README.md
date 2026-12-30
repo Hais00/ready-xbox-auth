@@ -34,7 +34,8 @@ only accepts partner services.
 ## Session
 
 - The keychain item of a profile has the refresh token, the client ID, the profile and the verified
-  Microsoft identity. A record of another profile or client ID is not accepted.
+  Microsoft identity. A record of another profile or client ID is not used, and stays until a sign-in or
+  a sign-out of that profile.
 - Access tokens stay in memory. Xbox Live tokens are dropped after the check.
 - `session_restore` renews the session five minutes before the access token expires, when `renew` is
   true and at the first use after a start. Renewals of a profile are never simultaneous.

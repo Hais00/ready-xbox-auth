@@ -26,12 +26,15 @@ public:
     /// Uses the attempt, whatever the outcome, and connects the profile.
     JSON complete(const std::string& profile, const std::string& attempt, const std::string& callback,
                   const Cancelled& cancelled = {});
-    void cancel(const std::string& profile);
+    /// Ends the profile's attempt. With its identifier it also undoes one that had just connected, when
+    /// the person went back before the app could show it.
+    void cancel(const std::string& profile, const std::string& attempt = {});
 
     /// Verifies the stored session, renewing it when it is about to expire or `renew` asks for it.
     /// `session_expired` and `account_changed` also delete it. Other failures keep it.
     JSON restore(const std::string& profile, bool renew = false, const Cancelled& cancelled = {});
-    /// {stored, accountID, displayName} without the network.
+    /// {stored, accountID, displayName} without the network. Also true for a session of another client ID,
+    /// which this one cannot use but can remove.
     JSON stored(const std::string& profile);
     void signOut(const std::string& profile);
 
@@ -40,8 +43,9 @@ private:
     struct Record;
 
     std::shared_ptr<Profile> state(const std::string& profile);
-    std::optional<Record> load(const std::string& profile);
+    std::optional<Record> load(const std::string& profile, bool anyClient = false);
     void save(const std::string& profile, const Record& record);
+    static void forget(Profile& entry);
     void discard(const std::string& profile, Profile& entry);
     JSON describe(const Profile& entry) const;
 
