@@ -615,6 +615,14 @@ void testMinecraftServicesAuth() {
     bool profileExists = true;
     bool ownsJava = true;
     int xstsStatus = 200;
+    std::uint64_t xstsError = 0;
+    int launcherLoginStatus = 200;
+    int loginStatus = 200;
+    int licenseStatus = 200;
+    int profileStatus = 200;
+    int legacyLoginCalls = 0;
+    int mcstoreCalls = 0;
+    bool sawLicenseRequestID = false;
 
     Transport transport = [&](const HTTPRequest& req) -> HTTPResponse {
         if (req.url == "https://user.auth.xboxlive.com/user/authenticate") {
@@ -624,21 +632,41 @@ void testMinecraftServicesAuth() {
             const auto body = parseObject(req.body);
             sawMCRelyingParty = (body["RelyingParty"] == "rp://api.minecraftservices.com/");
             if (xstsStatus != 200) {
-                return {xstsStatus, R"({"XErr":0})"};
+                return {xstsStatus, R"({"XErr":)" + std::to_string(xstsError) + "}"};
             }
             return {200, R"({"Token":"MC_XSTS","DisplayClaims":{"xui":[{"uhs":"U1","xid":"2535123456"}]}})"};
         }
-        if (req.url == "https://api.minecraftservices.com/authentication/login_with_xbox") {
+        if (req.url == "https://api.minecraftservices.com/launcher/login") {
             const auto body = parseObject(req.body);
+            check(body["xtoken"] == "XBL3.0 x=U1;MC_XSTS", "launcher/login xtoken");
+            check(body["platform"] == "PC_LAUNCHER", "launcher/login platform");
+            if (launcherLoginStatus != 200) {
+                return {launcherLoginStatus, R"({"errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo"})"};
+            }
+            return {200, R"({"access_token":"SECRET_MC_JWT","expires_in":86400})"};
+        }
+        if (req.url == "https://api.minecraftservices.com/authentication/login_with_xbox") {
+            ++legacyLoginCalls;
+            const auto body = parseObject(req.body);
+            if (loginStatus != 200) return {loginStatus, R"({"errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo"})"};
             check(body["identityToken"] == "XBL3.0 x=U1;MC_XSTS", "login_with_xbox identityToken");
             return {200, R"({"access_token":"SECRET_MC_JWT","expires_in":86400})"};
         }
+        if (req.url.starts_with("https://api.minecraftservices.com/entitlements/license?requestId=")) {
+            sawLicenseRequestID = req.url.size() > std::string("https://api.minecraftservices.com/entitlements/license?requestId=").size() + 30;
+            if (licenseStatus != 200) return {licenseStatus, "{}"};
+            return {200, ownsJava
+                ? R"({"items":[{"name":"product_minecraft"},{"name":"game_minecraft"}]})"
+                : R"({"items":[]})"};
+        }
         if (req.url == "https://api.minecraftservices.com/entitlements/mcstore") {
+            ++mcstoreCalls;
             return {200, ownsJava
                 ? R"({"items":[{"name":"product_minecraft"},{"name":"game_minecraft"}]})"
                 : R"({"items":[]})"};
         }
         if (req.url == "https://api.minecraftservices.com/minecraft/profile") {
+            if (profileStatus != 200) return {profileStatus, "{}"};
             return profileExists
                 ? HTTPResponse{200, R"({"id":"0123456789abcdef0123456789abcdef","name":"ReadyCrafter"})"}
                 : HTTPResponse{404, R"({"error":"NOT_FOUND"})"};
@@ -648,12 +676,25 @@ void testMinecraftServicesAuth() {
 
     auto ok = authenticateMinecraftFromTicket("d=TICKET", "2535123456", transport, clock);
     check(sawMCRelyingParty, "XSTS requests rp://api.minecraftservices.com/");
+    check(sawLicenseRequestID, "entitlements/license sends requestId UUID");
+    check(legacyLoginCalls == 0 && mcstoreCalls == 0, "primary launcher/login and license endpoints used");
     check(ok.available && ok.ownsJava && ok.hasProfile, "Minecraft Java owned with profile");
     check(ok.username == "ReadyCrafter", "Minecraft username");
     const JSON status = ok.statusJSON(now);
     check(status.dump().find("SECRET_MC_JWT") == std::string::npos, "status leaks no MC token");
     const JSON creds = ok.launchCredentialsJSON(now);
     check(creds["accessToken"] == "SECRET_MC_JWT", "launch credentials include accessToken");
+
+    launcherLoginStatus = 403;
+    loginStatus = 200;
+    auto fallbackOK = authenticateMinecraftFromTicket("d=TICKET", "2535123456", transport, clock);
+    check(fallbackOK.available && legacyLoginCalls == 1, "legacy login_with_xbox fallback succeeds when launcher/login returns 403");
+
+    licenseStatus = 404;
+    launcherLoginStatus = 200;
+    auto mcstoreFallback = authenticateMinecraftFromTicket("d=TICKET", "2535123456", transport, clock);
+    check(mcstoreFallback.available && mcstoreFallback.ownsJava && mcstoreCalls == 1, "mcstore fallback when license endpoint fails");
+    licenseStatus = 200;
 
     profileExists = false;
     auto noProfile = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
@@ -666,7 +707,36 @@ void testMinecraftServicesAuth() {
 
     xstsStatus = 403;
     auto refused = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
-    check(!refused.available && refused.reason == "minecraft_auth_refused", "XSTS refusal reported");
+    check(!refused.available && refused.reason == "minecraft_xsts_refused", "XSTS refusal reported");
+    xstsError = 2148916227;
+    auto banned = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!banned.available && banned.reason == "xbox_banned", "Xbox banned XErr reported");
+    xstsError = 2148916229;
+    auto restricted = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!restricted.available && restricted.reason == "xbox_restricted", "Xbox restricted XErr reported");
+    xstsError = 2148916234;
+    auto tos = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!tos.available && tos.reason == "xbox_tos_required", "Xbox ToS XErr reported");
+    xstsStatus = 200;
+    xstsError = 0;
+
+    launcherLoginStatus = 403;
+    loginStatus = 403;
+    legacyLoginCalls = 0;
+    auto registration = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!registration.available && registration.reason == "minecraft_app_registration" && legacyLoginCalls == 1,
+          "client approval is distinct from ownership");
+    launcherLoginStatus = 429;
+    legacyLoginCalls = 0;
+    auto limited = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!limited.available && limited.reason == "service_unavailable" && legacyLoginCalls == 0,
+          "temporary login refusal skips fallback");
+    launcherLoginStatus = 200;
+    loginStatus = 200;
+    profileStatus = 403;
+    auto profileDenied = authenticateMinecraftFromTicket("d=TICKET", "", transport, clock);
+    check(!profileDenied.available && profileDenied.reason == "minecraft_profile_refused" &&
+          profileDenied.accessToken.empty(), "profile failure must not look like missing ownership");
 }
 
 void writeLE16(std::uint8_t* p, std::uint16_t v) {

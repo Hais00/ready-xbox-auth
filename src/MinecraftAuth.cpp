@@ -2,13 +2,16 @@
 #include <ready/xbox/MinecraftAuth.hpp>
 
 #include <algorithm>
+#include <cstdio>
 
 namespace ready::xbox {
 namespace {
 
 constexpr std::string_view kXboxUserURL = "https://user.auth.xboxlive.com/user/authenticate";
 constexpr std::string_view kXSTSURL = "https://xsts.auth.xboxlive.com/xsts/authorize";
+constexpr std::string_view kMCLauncherLoginURL = "https://api.minecraftservices.com/launcher/login";
 constexpr std::string_view kMCLoginURL = "https://api.minecraftservices.com/authentication/login_with_xbox";
+constexpr std::string_view kMCLicenseURL = "https://api.minecraftservices.com/entitlements/license";
 constexpr std::string_view kMCEntitlementsURL = "https://api.minecraftservices.com/entitlements/mcstore";
 constexpr std::string_view kMCProfileURL = "https://api.minecraftservices.com/minecraft/profile";
 
@@ -17,15 +20,21 @@ JSON userClaim(const JSON& doc) {
     return users.is_array() && !users.empty() ? users.front() : JSON::object();
 }
 
-std::string refusalReason(const HTTPResponse& response) {
+std::string refusalReason(const HTTPResponse& response, const char* fallback) {
     if (response.status == 429 || response.status >= 500) {
         return "service_unavailable";
     }
     const auto doc = JSON::parse(response.body, nullptr, false);
     const auto xerr = doc.is_object() ? doc.find("XErr") : doc.end();
-    if (doc.is_object() && xerr != doc.end() && xerr->is_number_integer()) {
-        switch (xerr->get<std::int64_t>()) {
+    if (doc.is_object() && xerr != doc.end() && (xerr->is_number_unsigned() || xerr->is_number_integer())) {
+        const std::uint64_t code = xerr->is_number_unsigned()
+            ? xerr->get<std::uint64_t>()
+            : (xerr->get<std::int64_t>() > 0 ? static_cast<std::uint64_t>(xerr->get<std::int64_t>()) : 0);
+        switch (code) {
+        case 2148916227: return "xbox_banned";
+        case 2148916229: return "xbox_restricted";
         case 2148916233: return "no_xbox_account";
+        case 2148916234: return "xbox_tos_required";
         case 2148916235: return "region_unavailable";
         case 2148916236:
         case 2148916237: return "adult_verification_required";
@@ -33,7 +42,35 @@ std::string refusalReason(const HTTPResponse& response) {
         default: break;
         }
     }
-    return "minecraft_auth_refused";
+    if (response.status == 403 && doc.is_object()) {
+        const auto text = stringField(doc, "errorMessage");
+        if (text.find("Invalid app registration") != std::string::npos ||
+            text.find("aka.ms/AppRegInfo") != std::string::npos) {
+            return "minecraft_app_registration";
+        }
+    }
+    return fallback;
+}
+
+// Report only the local phase, HTTP status, numeric Xbox error and a fixed
+// reason code. Never publish response text, user claims or request data.
+std::string refused(HTTPResponse& response, const char* phase, const char* fallback) {
+    const auto code = refusalReason(response, fallback);
+    std::uint64_t number = 0;
+    if (const auto doc = JSON::parse(response.body, nullptr, false); doc.is_object()) {
+        auto error = doc.find("XErr");
+        if (error != doc.end()) {
+            if (error->is_number_unsigned()) {
+                number = error->get<std::uint64_t>();
+            } else if (error->is_number_integer() && error->get<std::int64_t>() > 0) {
+                number = static_cast<std::uint64_t>(error->get<std::int64_t>());
+            }
+        }
+    }
+    std::fprintf(stderr, "READY_MINECRAFT_AUTH phase=%s http=%d xbox_error=%llu code=%s\n",
+                 phase, response.status, static_cast<unsigned long long>(number), code.c_str());
+    wipe(response.body);
+    return code;
 }
 
 HTTPResponse postJSON(std::string_view url, const JSON& body, const Fields& extraHeaders,
@@ -102,7 +139,7 @@ MinecraftSession authenticateMinecraftFromTicket(const std::string& rpsTicket,
             }},
         }, {{"x-xbl-contract-version", "1"}}, transport, cancelled);
         if (userResp.status != 200) {
-            session.reason = refusalReason(userResp);
+            session.reason = refused(userResp, "xbox_user", "minecraft_xbox_refused");
             return session;
         }
         const auto userDoc = parseObject(userResp.body);
@@ -125,7 +162,7 @@ MinecraftSession authenticateMinecraftFromTicket(const std::string& rpsTicket,
         }, {{"x-xbl-contract-version", "1"}}, transport, cancelled);
         wipe(userToken);
         if (xstsResp.status != 200) {
-            session.reason = refusalReason(xstsResp);
+            session.reason = refused(xstsResp, "xsts", "minecraft_xsts_refused");
             return session;
         }
         const auto xstsDoc = parseObject(xstsResp.body);
@@ -142,14 +179,34 @@ MinecraftSession authenticateMinecraftFromTicket(const std::string& rpsTicket,
             return session;
         }
 
-        auto mcResp = postJSON(kMCLoginURL, {
-            {"identityToken", "XBL3.0 x=" + xstsUHS + ";" + xstsToken},
-        }, {}, transport, cancelled);
+        // Match PrismLauncher, MultiMC, ATLauncher, and Modrinth by calling /launcher/login first,
+        // falling back once to /authentication/login_with_xbox on 404/405 or app-registration 403.
+        std::string identityToken = "XBL3.0 x=" + xstsUHS + ";" + xstsToken;
         wipe(xstsToken);
+        auto mcResp = postJSON(kMCLauncherLoginURL, {
+            {"xtoken", identityToken},
+            {"platform", "PC_LAUNCHER"},
+        }, {}, transport, cancelled);
         if (mcResp.status != 200) {
-            session.reason = (mcResp.status == 429 || mcResp.status >= 500)
-                ? "service_unavailable" : "minecraft_auth_refused";
-            return session;
+            const int primaryStatus = mcResp.status;
+            const std::string primaryReason = refused(mcResp, "launcher_login", "minecraft_login_refused");
+            const bool tryLegacy = primaryStatus == 404 || primaryStatus == 405 ||
+                                   primaryReason == "minecraft_app_registration";
+            if (!tryLegacy) {
+                wipe(identityToken);
+                session.reason = primaryReason;
+                return session;
+            }
+            mcResp = postJSON(kMCLoginURL, {
+                {"identityToken", identityToken},
+            }, {}, transport, cancelled);
+            wipe(identityToken);
+            if (mcResp.status != 200) {
+                session.reason = refused(mcResp, "login_with_xbox", "minecraft_login_refused");
+                return session;
+            }
+        } else {
+            wipe(identityToken);
         }
         const auto mcDoc = parseObject(mcResp.body);
         wipe(mcResp.body);
@@ -165,21 +222,30 @@ MinecraftSession authenticateMinecraftFromTicket(const std::string& rpsTicket,
         session.expiresAt = clock() + expiresIn;
         session.available = true;
 
-        auto entResp = getBearer(kMCEntitlementsURL, session.accessToken, transport, cancelled);
-        if (entResp.status == 200) {
-            const auto entDoc = JSON::parse(entResp.body, nullptr, false);
-            const auto items = entDoc.is_object() ? entDoc.find("items") : entDoc.end();
-            if (entDoc.is_object() && items != entDoc.end() && items->is_array()) {
-                for (const auto& item : *items) {
-                    const std::string name = stringField(item, "name");
-                    if (name == "product_minecraft" || name == "game_minecraft") {
-                        session.ownsJava = true;
-                        break;
+        const auto checkEntitlements = [&](std::string_view url) {
+            auto entResp = getBearer(url, session.accessToken, transport, cancelled);
+            if (entResp.status == 200) {
+                const auto entDoc = JSON::parse(entResp.body, nullptr, false);
+                const auto items = entDoc.is_object() ? entDoc.find("items") : entDoc.end();
+                if (entDoc.is_object() && items != entDoc.end() && items->is_array()) {
+                    for (const auto& item : *items) {
+                        const std::string name = stringField(item, "name");
+                        if (name == "product_minecraft" || name == "game_minecraft") {
+                            session.ownsJava = true;
+                            break;
+                        }
                     }
                 }
             }
+            const int status = entResp.status;
+            wipe(entResp.body);
+            return status;
+        };
+        const int licenseStatus = checkEntitlements(
+            std::string(kMCLicenseURL) + "?requestId=" + randomUUID());
+        if (!session.ownsJava || licenseStatus != 200) {
+            checkEntitlements(kMCEntitlementsURL);
         }
-        wipe(entResp.body);
 
         auto profResp = getBearer(kMCProfileURL, session.accessToken, transport, cancelled);
         if (profResp.status == 200) {
@@ -195,8 +261,10 @@ MinecraftSession authenticateMinecraftFromTicket(const std::string& rpsTicket,
         } else if (profResp.status == 404) {
             session.hasProfile = false;
             session.reason = session.ownsJava ? "minecraft_no_profile" : "minecraft_not_owned";
-        } else if (profResp.status == 401 || profResp.status == 403) {
-            session.reason = "minecraft_auth_refused";
+        } else {
+            session.reason = refused(profResp, "profile", "minecraft_profile_refused");
+            session.available = false;
+            session.clearSecret();
         }
         wipe(profResp.body);
         if (session.reason.empty() && !session.ownsJava) {
